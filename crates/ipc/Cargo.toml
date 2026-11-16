@@ -7,3 +7,8 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+faderry-graph = { path = "../graph" }
+rtrb.workspace = true
+serde.workspace = true
