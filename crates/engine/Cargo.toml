@@ -8,3 +8,8 @@ license = "GPL-3.0-or-later"
 [[bin]]
 name = "faderry-engine"
 path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+faderry-audio-io = { path = "../audio-io" }
+rtrb.workspace = true

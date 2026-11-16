@@ -7,3 +7,11 @@ license = "GPL-3.0-or-later"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+hound.workspace = true
+rtrb.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cpal.workspace = true
