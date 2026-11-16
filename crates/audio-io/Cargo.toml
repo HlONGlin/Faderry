@@ -1,0 +1,9 @@
+[package]
+name = "faderry-audio-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/lib.rs"

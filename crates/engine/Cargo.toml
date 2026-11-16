@@ -1,0 +1,10 @@
+[package]
+name = "faderry-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "faderry-engine"
+path = "src/main.rs"
