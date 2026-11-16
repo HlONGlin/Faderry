@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use faderry_audio_io::{AudioBackend, NullBackend, PlatformBackend};
+use faderry_dsp::{Biquad, DelayLine, EQ31_FREQUENCIES, GraphicEq31};
 
 fn main() {
     if let Err(error) = run() {
@@ -20,6 +21,7 @@ fn run() -> anyhow::Result<()> {
     match command.as_str() {
         "--list-devices" => list_devices(),
         "--selftest-null" => selftest_null(),
+        "--selftest-dsp" => selftest_dsp(),
         "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -94,5 +96,49 @@ fn selftest_null() -> anyhow::Result<()> {
 }
 
 fn print_usage() {
-    println!("faderry-engine [--list-devices | --selftest-null | --help]");
+    println!("faderry-engine [--list-devices | --selftest-null | --selftest-dsp | --help]");
+}
+
+fn selftest_dsp() -> anyhow::Result<()> {
+    let sample_rate = 48_000.0;
+    let mut peaking = Biquad::peaking(sample_rate, 1_000.0, 6.0, 1.0);
+    let mut peak = 0.0_f32;
+    for index in 0..48_000 {
+        let input = (2.0 * std::f32::consts::PI * 1_000.0 * index as f32 / sample_rate).sin();
+        peak = peak.max(peaking.process_sample(input).abs());
+    }
+    anyhow::ensure!(
+        (peak - 2.0).abs() <= 0.2,
+        "peaking self-test peak was {peak}"
+    );
+
+    let mut eq = GraphicEq31::new(sample_rate);
+    let mut max_difference = 0.0_f32;
+    for index in 0..256 {
+        let input = (index as f32 * 0.071).sin();
+        max_difference = max_difference.max((eq.process_sample(input) - input).abs());
+    }
+    anyhow::ensure!(
+        max_difference < 1e-6,
+        "flat EQ self-test difference was {max_difference}"
+    );
+
+    let mut delay = DelayLine::new(1_024, 480);
+    let mut delayed_peak = 0;
+    for index in 0..1_024 {
+        let input = if index == 0 { 1.0 } else { 0.0 };
+        if delay.process_sample(input).abs() > 0.5 {
+            delayed_peak = index;
+        }
+    }
+    anyhow::ensure!(
+        (delayed_peak as i32 - 480).abs() <= 2,
+        "delay self-test peak was {delayed_peak}"
+    );
+
+    println!(
+        "OK: EQ31 {} bands, 1 kHz peaking peak {peak:.3}, flat delta {max_difference:.2e}, delay peak {delayed_peak}",
+        EQ31_FREQUENCIES.len()
+    );
+    Ok(())
 }
