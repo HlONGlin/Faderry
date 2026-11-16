@@ -120,7 +120,10 @@ fn selftest_graph(args: &[String]) -> anyhow::Result<()> {
     let output_meter = PeakRms::measure(&rendered.samples);
     let meters = MeterTable::new();
     meters.publish(MeterFrame::default());
-    anyhow::ensure!(meters.header().seq == 1, "meter table did not publish a frame");
+    anyhow::ensure!(
+        meters.header().seq == 1,
+        "meter table did not publish a frame"
+    );
     anyhow::ensure!(
         rendered.samples.len() / usize::from(rendered.channels)
             == source.samples.len() / usize::from(source.channels),
