@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Realtime graph runner shared by the CLI and desktop shell.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use faderry_audio_io::{AudioBackend, AudioStream, NullBackend, PlatformBackend};
+use faderry_dsp::{DelayLine, GraphicEq31, Limiter, LowCut};
+use faderry_graph::Project;
+use faderry_ipc::{BusMeter, Cmd, MeterFrame, Peak, Target};
+
+const BLOCK: usize = 128;
+const INPUTS: usize = 8;
+const BUSES: usize = 8;
+const METER_INTERVAL: usize = 800;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatus {
+    pub running: bool,
+    pub backend: String,
+    pub input_device: String,
+    pub output_device: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceLists {
+    pub inputs: Vec<faderry_audio_io::DeviceInfo>,
+    pub outputs: Vec<faderry_audio_io::DeviceInfo>,
+    pub backend: String,
+}
+
+pub struct AudioEngine {
+    commands: Mutex<rtrb::Producer<Cmd>>,
+    meters: Mutex<rtrb::Consumer<MeterFrame>>,
+    latest_meter: Mutex<MeterFrame>,
+    running: std::sync::Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    status: EngineStatus,
+}
+
+impl AudioEngine {
+    pub fn list_devices() -> DeviceLists {
+        let backend = PlatformBackend;
+        match (backend.list_inputs(), backend.list_outputs()) {
+            (Ok(inputs), Ok(outputs)) => DeviceLists {
+                inputs,
+                outputs,
+                backend: backend.name().to_owned(),
+            },
+            _ => DeviceLists {
+                inputs: NullBackend.list_inputs().unwrap_or_default(),
+                outputs: NullBackend.list_outputs().unwrap_or_default(),
+                backend: "Null".to_owned(),
+            },
+        }
+    }
+
+    pub fn start(project: Project) -> Self {
+        let project = complete_project(project);
+        match Self::start_platform(project.clone()) {
+            Ok(engine) => engine,
+            Err(error) => Self::start_null(project, Some(error.to_string())),
+        }
+    }
+
+    pub fn send(&self, command: Cmd) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(&command, Cmd::ApplyProject(_)),
+            "project replacement must restart the engine outside the processing thread"
+        );
+        self.commands
+            .lock()
+            .map_err(|_| anyhow::anyhow!("engine command queue is unavailable"))?
+            .push(command)
+            .map_err(|_| anyhow::anyhow!("engine command queue is full"))
+    }
+
+    pub fn replace_project(&mut self, project: Project) {
+        let retired = std::mem::replace(self, Self::idle("reloading project".to_owned()));
+        drop(retired);
+        *self = Self::start(project);
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        self.status.clone()
+    }
+
+    pub fn meter_snapshot(&self) -> MeterFrame {
+        let Ok(mut consumer) = self.meters.lock() else {
+            return MeterFrame::default();
+        };
+        let Ok(mut latest) = self.latest_meter.lock() else {
+            return MeterFrame::default();
+        };
+        while let Ok(frame) = consumer.pop() {
+            *latest = frame;
+        }
+        *latest
+    }
+
+    fn start_platform(project: Project) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            project.inputs[0].device_id != "null-input"
+                && project.buses[0].device_id != "null-output",
+            "select an input and program output device to enable live audio"
+        );
+        let backend = PlatformBackend;
+        let inputs = backend.list_inputs()?;
+        let outputs = backend.list_outputs()?;
+        let input = inputs
+            .iter()
+            .find(|device| device.id == project.inputs[0].device_id && device.id != "null-input")
+            .or_else(|| inputs.iter().find(|device| device.is_default))
+            .or_else(|| inputs.first())
+            .ok_or_else(|| anyhow::anyhow!("no WASAPI input devices"))?;
+        let output = outputs
+            .iter()
+            .find(|device| device.id == project.buses[0].device_id && device.id != "null-output")
+            .or_else(|| outputs.iter().find(|device| device.is_default))
+            .or_else(|| outputs.first())
+            .ok_or_else(|| anyhow::anyhow!("no WASAPI output devices"))?;
+        let sample_rate = if matches!(input.default_sr, 44_100 | 48_000 | 96_000) {
+            input.default_sr
+        } else {
+            48_000
+        };
+        let capture_channels: Vec<u16> = project
+            .inputs
+            .iter()
+            .map(|item| {
+                item.channels
+                    .first()
+                    .copied()
+                    .filter(|channel| *channel < input.channels)
+                    .unwrap_or(0)
+            })
+            .collect();
+        Self::start_streams(
+            project,
+            &backend,
+            &input.id,
+            &output.id,
+            sample_rate,
+            capture_channels,
+            EngineStatus {
+                running: true,
+                backend: backend.name().to_owned(),
+                input_device: input.name.clone(),
+                output_device: output.name.clone(),
+                error: None,
+            },
+        )
+    }
+
+    fn start_null(project: Project, error: Option<String>) -> Self {
+        let backend = NullBackend;
+        let capture_channels: Vec<u16> = project
+            .inputs
+            .iter()
+            .map(|item| item.channels.first().copied().unwrap_or(0))
+            .collect();
+        Self::start_streams(
+            project,
+            &backend,
+            "null-input",
+            "null-output",
+            48_000,
+            capture_channels,
+            EngineStatus {
+                running: true,
+                backend: if error.is_some() {
+                    "Null (fallback)"
+                } else {
+                    "Null"
+                }
+                .to_owned(),
+                input_device: "Null Input".to_owned(),
+                output_device: "Null Output".to_owned(),
+                error,
+            },
+        )
+        .unwrap_or_else(|error| Self::idle(error.to_string()))
+    }
+
+    fn start_streams<B: AudioBackend + ?Sized>(
+        project: Project,
+        backend: &B,
+        input_id: &str,
+        output_id: &str,
+        sample_rate: u32,
+        capture_channels: Vec<u16>,
+        status: EngineStatus,
+    ) -> anyhow::Result<Self> {
+        let (command_tx, command_rx) = rtrb::RingBuffer::new(256);
+        let (meter_tx, meter_rx) = rtrb::RingBuffer::new(32);
+        let input_channels = capture_channels.len().max(1);
+        let (capture_tx, capture_rx) = rtrb::RingBuffer::new(BLOCK * input_channels * 64);
+        let capture_stream =
+            backend.open_capture(input_id, sample_rate, BLOCK, &capture_channels, capture_tx)?;
+        let outputs = backend.list_outputs()?;
+        let mut playback_streams = Vec::with_capacity(BUSES);
+        let mut playback_producers = Vec::with_capacity(BUSES);
+        let mut playback_channels = Vec::with_capacity(BUSES);
+        for bus_index in 0..BUSES {
+            let bus = &project.buses[bus_index];
+            if bus_index > 0 && bus.device_id == "null-output" {
+                playback_producers.push(None);
+                playback_channels.push(0);
+                continue;
+            }
+            let output = outputs
+                .iter()
+                .find(|device| device.id == bus.device_id && device.id != "null-output")
+                .or_else(|| outputs.iter().find(|device| device.id == output_id))
+                .or_else(|| outputs.iter().find(|device| device.is_default))
+                .or_else(|| outputs.first())
+                .ok_or_else(|| anyhow::anyhow!("no output devices"))?;
+            let requested: Vec<u16> = if bus.channels.is_empty() {
+                vec![0, 1]
+            } else {
+                bus.channels.iter().copied().take(2).collect()
+            };
+            let channels: Vec<u16> = requested
+                .iter()
+                .map(|channel| {
+                    if *channel < output.channels {
+                        *channel
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut channels = if channels.is_empty() {
+                vec![0, 1]
+            } else {
+                channels
+            };
+            channels.dedup();
+            let ring_channels = channels.len().clamp(1, 2);
+            let (producer, consumer) = rtrb::RingBuffer::new(BLOCK * ring_channels * 64);
+            let stream =
+                backend.open_playback(&output.id, sample_rate, BLOCK, &channels, consumer)?;
+            playback_streams.push(stream);
+            playback_producers.push(Some(producer));
+            playback_channels.push(ring_channels);
+        }
+        let running = std::sync::Arc::new(AtomicBool::new(true));
+        let worker_running = std::sync::Arc::clone(&running);
+        let processor = Processor::new(project, sample_rate);
+        let worker = thread::Builder::new()
+            .name("faderry-process".to_owned())
+            .spawn(move || {
+                process_loop(
+                    processor,
+                    input_channels,
+                    capture_rx,
+                    playback_producers,
+                    playback_channels,
+                    command_rx,
+                    meter_tx,
+                    capture_stream,
+                    playback_streams,
+                    worker_running,
+                )
+            })?;
+        Ok(Self {
+            commands: Mutex::new(command_tx),
+            meters: Mutex::new(meter_rx),
+            latest_meter: Mutex::new(MeterFrame::default()),
+            running,
+            worker: Some(worker),
+            status,
+        })
+    }
+
+    fn idle(error: String) -> Self {
+        let (commands, _command_rx) = rtrb::RingBuffer::new(2);
+        let (_meter_tx, meters) = rtrb::RingBuffer::new(2);
+        Self {
+            commands: Mutex::new(commands),
+            meters: Mutex::new(meters),
+            latest_meter: Mutex::new(MeterFrame::default()),
+            running: std::sync::Arc::new(AtomicBool::new(false)),
+            worker: None,
+            status: EngineStatus {
+                running: false,
+                backend: "Unavailable".to_owned(),
+                input_device: String::new(),
+                output_device: String::new(),
+                error: Some(error),
+            },
+        }
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_loop(
+    mut processor: Processor,
+    input_channels: usize,
+    mut capture: rtrb::Consumer<f32>,
+    mut playback: Vec<Option<rtrb::Producer<f32>>>,
+    playback_channels: Vec<usize>,
+    mut commands: rtrb::Consumer<Cmd>,
+    mut meters: rtrb::Producer<MeterFrame>,
+    capture_stream: Box<dyn AudioStream>,
+    playback_streams: Vec<Box<dyn AudioStream>>,
+    running: std::sync::Arc<AtomicBool>,
+) {
+    let sample_rate = processor.sample_rate;
+    let mut frame = MeterFrame::default();
+    let mut input_peaks = [0.0_f32; INPUTS];
+    let mut input_holds = [0.0_f32; INPUTS];
+    let mut input_hold_remaining = [0_usize; INPUTS];
+    let mut bus_peaks = [0.0_f32; BUSES];
+    let mut bus_holds = [0.0_f32; BUSES];
+    let mut bus_hold_remaining = [0_usize; BUSES];
+    let mut bus_energy = [0.0_f64; BUSES];
+    let mut bus_reduction = [0.0_f32; BUSES];
+    let mut frames_since_meter = 0;
+    let mut xruns = 0_u64;
+    let mut interval_started = Instant::now();
+    let block_samples = BLOCK * input_channels;
+    let mut block = [[0.0_f32; INPUTS]; BLOCK];
+    while running.load(Ordering::Acquire)
+        && capture_stream.is_running()
+        && playback_streams.iter().all(|stream| stream.is_running())
+    {
+        if capture.slots() < block_samples {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        while let Ok(command) = commands.pop() {
+            apply_command(&mut processor, command, sample_rate);
+        }
+        for samples in block.iter_mut() {
+            samples.fill(0.0);
+            for sample in samples.iter_mut().take(input_channels) {
+                *sample = capture.pop().unwrap_or(0.0);
+            }
+            let (bus_outputs, input_levels, bus_levels, reductions) =
+                processor.process_frame(samples);
+            for input in 0..INPUTS {
+                input_peaks[input] = input_peaks[input].max(input_levels[input]);
+            }
+            for bus in 0..BUSES {
+                bus_peaks[bus] = bus_peaks[bus].max(bus_levels[bus]);
+                bus_energy[bus] +=
+                    f64::from(bus_outputs[bus][0].powi(2) + bus_outputs[bus][1].powi(2)) * 0.5;
+                bus_reduction[bus] = bus_reduction[bus].max(reductions[bus]);
+            }
+            for bus in 0..playback.len() {
+                let Some(queue) = playback[bus].as_mut() else {
+                    continue;
+                };
+                let [left, right] = bus_outputs[bus];
+                let pushed = if playback_channels[bus] == 1 {
+                    queue.push((left + right) * 0.5).is_ok()
+                } else {
+                    queue.push(left).is_ok() && queue.push(right).is_ok()
+                };
+                if !pushed {
+                    xruns = xruns.saturating_add(1);
+                }
+            }
+            frames_since_meter += 1;
+            if frames_since_meter >= METER_INTERVAL {
+                frame.seq = frame.seq.saturating_add(1);
+                frame.xruns = xruns;
+                let elapsed = interval_started.elapsed().as_secs_f32().max(0.000_001);
+                frame.cpu_pct = (METER_INTERVAL as f32 / sample_rate as f32 / elapsed * 100.0)
+                    .clamp(0.0, 100.0);
+                for index in 0..INPUTS {
+                    let peak = input_peaks[index];
+                    if peak >= input_holds[index] {
+                        input_holds[index] = peak;
+                        input_hold_remaining[index] = sample_rate as usize * 4 / 5;
+                    } else if input_hold_remaining[index] > METER_INTERVAL {
+                        input_hold_remaining[index] -= METER_INTERVAL;
+                    } else {
+                        input_holds[index] = peak;
+                        input_hold_remaining[index] = 0;
+                    }
+                    frame.inputs[index] = Peak {
+                        peak_db: to_db(peak),
+                        hold_db: to_db(input_holds[index]),
+                    };
+                    input_peaks[index] = 0.0;
+                }
+                for index in 0..BUSES {
+                    let peak = bus_peaks[index];
+                    if peak >= bus_holds[index] {
+                        bus_holds[index] = peak;
+                        bus_hold_remaining[index] = sample_rate as usize * 4 / 5;
+                    } else if bus_hold_remaining[index] > METER_INTERVAL {
+                        bus_hold_remaining[index] -= METER_INTERVAL;
+                    } else {
+                        bus_holds[index] = peak;
+                        bus_hold_remaining[index] = 0;
+                    }
+                    let rms = (bus_energy[index] / METER_INTERVAL as f64).sqrt() as f32;
+                    frame.buses[index] = BusMeter {
+                        peak_db: to_db(peak),
+                        hold_db: to_db(bus_holds[index]),
+                        lufs_s: to_db(rms),
+                        gr_db: bus_reduction[index],
+                    };
+                    bus_peaks[index] = 0.0;
+                    bus_energy[index] = 0.0;
+                    bus_reduction[index] = 0.0;
+                }
+                let _ = meters.push(frame);
+                frames_since_meter = 0;
+                interval_started = Instant::now();
+            }
+        }
+    }
+}
+
+struct Processor {
+    project: Project,
+    input_gain_db: [LinearRamp; INPUTS],
+    input_pan: [LinearRamp; INPUTS],
+    input_gate: [LinearRamp; INPUTS],
+    input_phase: [LinearRamp; INPUTS],
+    pfl_mix: [LinearRamp; INPUTS],
+    route_gain: [[LinearRamp; BUSES]; INPUTS],
+    input_eq: [EqFade; INPUTS],
+    low_cut: [LowCutFade; INPUTS],
+    bus_fader_db: [LinearRamp; BUSES],
+    bus_eq: [[EqFade; 2]; BUSES],
+    delay: [[DelayFade; 2]; BUSES],
+    limiter: [[LimiterFade; 2]; BUSES],
+    ramp_samples: usize,
+    sample_rate: u32,
+}
+
+impl Processor {
+    fn new(mut project: Project, sample_rate: u32) -> Self {
+        project
+            .routes
+            .reserve(64usize.saturating_sub(project.routes.len()));
+        let rate = sample_rate as f32;
+        let ramp_samples = (sample_rate as usize / 100).max(1);
+        let has_solo = project.inputs.iter().any(|input| input.solo);
+        let input_gain_db =
+            std::array::from_fn(|index| LinearRamp::new(project.inputs[index].gain_db));
+        let input_pan = std::array::from_fn(|index| LinearRamp::new(project.inputs[index].pan));
+        let input_gate = std::array::from_fn(|index| {
+            let input = &project.inputs[index];
+            LinearRamp::new(if input.mute || (has_solo && !input.solo) {
+                0.0
+            } else {
+                1.0
+            })
+        });
+        let input_phase = std::array::from_fn(|index| {
+            LinearRamp::new(if project.inputs[index].phase {
+                -1.0
+            } else {
+                1.0
+            })
+        });
+        let pfl_mix = std::array::from_fn(|index| {
+            LinearRamp::new(if project.inputs[index].pfl { 1.0 } else { 0.0 })
+        });
+        let route_gain = std::array::from_fn(|input| {
+            std::array::from_fn(|bus| {
+                LinearRamp::new(if route_enabled(&project, input, bus) {
+                    1.0
+                } else {
+                    0.0
+                })
+            })
+        });
+        let input_eq =
+            std::array::from_fn(|index| EqFade::new(rate, &project.inputs[index].eq.bands));
+        let low_cut = std::array::from_fn(|index| {
+            let cut = &project.inputs[index].low_cut;
+            LowCutFade::new(rate, cut.hz, cut.slope)
+        });
+        let bus_fader_db =
+            std::array::from_fn(|index| LinearRamp::new(project.buses[index].fader_db));
+        let bus_eq = std::array::from_fn(|bus| {
+            std::array::from_fn(|_| EqFade::new(rate, &project.buses[bus].eq.bands))
+        });
+        let delay = std::array::from_fn(|bus| {
+            let samples = (project.buses[bus].delay_ms * rate / 1000.0).round() as usize;
+            std::array::from_fn(|_| DelayFade::new(sample_rate as usize * 2, samples))
+        });
+        let limiter = std::array::from_fn(|bus| {
+            std::array::from_fn(|_| {
+                LimiterFade::new(
+                    (sample_rate / 1000).max(1) as usize,
+                    project.buses[bus].limiter.ceiling_dbtp,
+                    project.buses[bus].limiter.on,
+                )
+            })
+        });
+        Self {
+            project,
+            input_gain_db,
+            input_pan,
+            input_gate,
+            input_phase,
+            pfl_mix,
+            route_gain,
+            input_eq,
+            low_cut,
+            bus_fader_db,
+            bus_eq,
+            delay,
+            limiter,
+            ramp_samples,
+            sample_rate,
+        }
+    }
+
+    fn process_frame(
+        &mut self,
+        samples: &[f32; INPUTS],
+    ) -> ([[f32; 2]; BUSES], [f32; INPUTS], [f32; BUSES], [f32; BUSES]) {
+        let mut buses = [[0.0_f32; 2]; BUSES];
+        let mut input_levels = [0.0_f32; INPUTS];
+        let mut bus_levels = [0.0_f32; BUSES];
+        let mut bus_reduction = [0.0_f32; BUSES];
+        for input_index in 0..INPUTS {
+            let gate = self.input_gate[input_index].next();
+            let phase = self.input_phase[input_index].next();
+            let gain_db = self.input_gain_db[input_index].next();
+            let pan = self.input_pan[input_index].next().clamp(-1.0, 1.0);
+            let _ = self.pfl_mix[input_index].next();
+            let mut value = samples[input_index] * gate * phase;
+            value = self.low_cut[input_index].process_sample(value);
+            value = self.input_eq[input_index].process_sample(value);
+            value *= db_to_gain(gain_db);
+            input_levels[input_index] = value.abs();
+            let left = value * (1.0 - pan) * 0.5;
+            let right = value * (1.0 + pan) * 0.5;
+            for bus_index in 0..BUSES {
+                let route = self.route_gain[input_index][bus_index].next();
+                buses[bus_index][0] += left * route;
+                buses[bus_index][1] += right * route;
+            }
+        }
+        for bus_index in 0..BUSES {
+            let fader_db = self.bus_fader_db[bus_index].next();
+            for channel in 0..2 {
+                let mut value =
+                    self.delay[bus_index][channel].process_sample(buses[bus_index][channel]);
+                value = self.bus_eq[bus_index][channel].process_sample(value);
+                let (limited, reduction) = self.limiter[bus_index][channel].process_sample(value);
+                bus_reduction[bus_index] = bus_reduction[bus_index].max(reduction);
+                value = limited * db_to_gain(fader_db);
+                buses[bus_index][channel] = value;
+                bus_levels[bus_index] = bus_levels[bus_index].max(value.abs());
+            }
+        }
+        (buses, input_levels, bus_levels, bus_reduction)
+    }
+}
+
+fn apply_command(processor: &mut Processor, command: Cmd, sample_rate: u32) {
+    match command {
+        Cmd::SetGain { input, db } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                item.gain_db = db.clamp(-24.0, 12.0);
+                processor.input_gain_db[index].set_target(item.gain_db, processor.ramp_samples);
+            }
+        }
+        Cmd::SetPan { input, pan } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                item.pan = pan.clamp(-1.0, 1.0);
+                processor.input_pan[index].set_target(item.pan, processor.ramp_samples);
+            }
+        }
+        Cmd::SetMute { input, on } => {
+            if let Some(item) = processor.project.inputs.get_mut(usize::from(input)) {
+                item.mute = on;
+            }
+            sync_input_gates(processor);
+        }
+        Cmd::SetSolo { input, on } => {
+            if let Some(item) = processor.project.inputs.get_mut(usize::from(input)) {
+                item.solo = on;
+            }
+            sync_input_gates(processor);
+        }
+        Cmd::SetPfl { input, on } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                item.pfl = on;
+                processor.pfl_mix[index]
+                    .set_target(if on { 1.0 } else { 0.0 }, processor.ramp_samples);
+            }
+        }
+        Cmd::SetPhase { input, on } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                item.phase = on;
+                processor.input_phase[index]
+                    .set_target(if on { -1.0 } else { 1.0 }, processor.ramp_samples);
+            }
+        }
+        Cmd::SetLowCut { input, hz, slope } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                item.low_cut.hz = hz.clamp(40.0, 300.0);
+                item.low_cut.slope = if slope >= 24 { 24 } else { 12 };
+                processor.low_cut[index].set(
+                    sample_rate as f32,
+                    item.low_cut.hz,
+                    item.low_cut.slope,
+                    processor.ramp_samples,
+                );
+            }
+        }
+        Cmd::SetEqBand {
+            target: Target::Input(input),
+            band,
+            db,
+        } => {
+            let index = usize::from(input);
+            if let Some(item) = processor.project.inputs.get_mut(index) {
+                if let Some(value) = item.eq.bands.get_mut(usize::from(band)) {
+                    *value = db.clamp(-15.0, 15.0);
+                    processor.input_eq[index].set_band(
+                        usize::from(band),
+                        *value,
+                        processor.ramp_samples,
+                    );
+                }
+            }
+        }
+        Cmd::SetEqBand {
+            target: Target::Bus(bus),
+            band,
+            db,
+        } => {
+            let index = usize::from(bus);
+            if let Some(item) = processor.project.buses.get_mut(index) {
+                if let Some(value) = item.eq.bands.get_mut(usize::from(band)) {
+                    *value = db.clamp(-15.0, 15.0);
+                    for channel in 0..2 {
+                        processor.bus_eq[index][channel].set_band(
+                            usize::from(band),
+                            *value,
+                            processor.ramp_samples,
+                        );
+                    }
+                }
+            }
+        }
+        Cmd::SetRoute { input, bus, on } => {
+            if let Some(route) = processor
+                .project
+                .routes
+                .iter_mut()
+                .find(|route| route.input == input && route.bus == bus)
+            {
+                route.on = on;
+            } else if processor.project.routes.len() < 64 {
+                processor
+                    .project
+                    .routes
+                    .push(faderry_graph::Route { input, bus, on });
+            }
+            if usize::from(input) < INPUTS && usize::from(bus) < BUSES {
+                processor.route_gain[usize::from(input)][usize::from(bus)]
+                    .set_target(if on { 1.0 } else { 0.0 }, processor.ramp_samples);
+            }
+        }
+        Cmd::SetBusDelay { bus, ms } => {
+            let index = usize::from(bus);
+            if let Some(item) = processor.project.buses.get_mut(index) {
+                item.delay_ms = ms.clamp(0.0, 2000.0);
+                let samples = (item.delay_ms * sample_rate as f32 / 1000.0).round() as usize;
+                for channel in 0..2 {
+                    processor.delay[index][channel]
+                        .set_delay_samples(samples, processor.ramp_samples);
+                }
+            }
+        }
+        Cmd::SetBusFader { bus, db } => {
+            let index = usize::from(bus);
+            if let Some(item) = processor.project.buses.get_mut(index) {
+                item.fader_db = db.clamp(-24.0, 12.0);
+                processor.bus_fader_db[index].set_target(item.fader_db, processor.ramp_samples);
+            }
+        }
+        Cmd::SetBusLimiter { bus, on, ceiling } => {
+            let index = usize::from(bus);
+            if let Some(item) = processor.project.buses.get_mut(index) {
+                item.limiter.on = on;
+                item.limiter.ceiling_dbtp = ceiling.clamp(-12.0, 0.0);
+                for channel in 0..2 {
+                    processor.limiter[index][channel]
+                        .set_ceiling_db(item.limiter.ceiling_dbtp, processor.ramp_samples);
+                    processor.limiter[index][channel]
+                        .set_enabled(item.limiter.on, processor.ramp_samples);
+                }
+            }
+        }
+        Cmd::ApplyProject(_) => {
+            unreachable!("project replacement is handled outside the audio thread")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LinearRamp {
+    current: f32,
+    target: f32,
+    step: f32,
+    remaining: usize,
+}
+
+impl LinearRamp {
+    fn new(value: f32) -> Self {
+        Self {
+            current: value,
+            target: value,
+            step: 0.0,
+            remaining: 0,
+        }
+    }
+
+    fn set_target(&mut self, target: f32, samples: usize) {
+        self.target = target;
+        self.remaining = samples;
+        self.step = if samples == 0 {
+            0.0
+        } else {
+            (target - self.current) / samples as f32
+        };
+        if samples == 0 {
+            self.current = target;
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.current += self.step;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current = self.target;
+            }
+        }
+        self.current
+    }
+}
+
+struct EqFade {
+    active: GraphicEq31,
+    next: GraphicEq31,
+    mix: LinearRamp,
+    fading: bool,
+}
+
+impl EqFade {
+    fn new(sample_rate: f32, bands: &[f32; 31]) -> Self {
+        let mut active = GraphicEq31::new(sample_rate);
+        for (index, gain) in bands.iter().copied().enumerate() {
+            active.set_band(index, gain);
+        }
+        Self {
+            next: active.clone(),
+            active,
+            mix: LinearRamp::new(1.0),
+            fading: false,
+        }
+    }
+
+    fn set_band(&mut self, band: usize, gain: f32, samples: usize) {
+        self.next = self.active.clone();
+        self.next.set_band(band, gain);
+        self.mix = LinearRamp::new(0.0);
+        self.mix.set_target(1.0, samples);
+        self.fading = true;
+    }
+
+    fn process_sample(&mut self, input: f32) -> f32 {
+        if !self.fading {
+            return self.active.process_sample(input);
+        }
+        let old = self.active.process_sample(input);
+        let new = self.next.process_sample(input);
+        let mix = self.mix.next();
+        if self.mix.remaining == 0 {
+            std::mem::swap(&mut self.active, &mut self.next);
+            self.fading = false;
+        }
+        old * (1.0 - mix) + new * mix
+    }
+}
+
+struct LowCutFade {
+    active: LowCut,
+    next: LowCut,
+    mix: LinearRamp,
+    fading: bool,
+}
+
+impl LowCutFade {
+    fn new(sample_rate: f32, frequency: f32, slope: u8) -> Self {
+        let active = LowCut::new(sample_rate, frequency, slope);
+        Self {
+            next: active,
+            active,
+            mix: LinearRamp::new(1.0),
+            fading: false,
+        }
+    }
+
+    fn set(&mut self, sample_rate: f32, frequency: f32, slope: u8, samples: usize) {
+        self.next = LowCut::new(sample_rate, frequency, slope);
+        self.mix = LinearRamp::new(0.0);
+        self.mix.set_target(1.0, samples);
+        self.fading = true;
+    }
+
+    fn process_sample(&mut self, input: f32) -> f32 {
+        if !self.fading {
+            return self.active.process_sample(input);
+        }
+        let old = self.active.process_sample(input);
+        let new = self.next.process_sample(input);
+        let mix = self.mix.next();
+        if self.mix.remaining == 0 {
+            std::mem::swap(&mut self.active, &mut self.next);
+            self.fading = false;
+        }
+        old * (1.0 - mix) + new * mix
+    }
+}
+
+struct DelayFade {
+    active: DelayLine,
+    next: DelayLine,
+    mix: LinearRamp,
+    fading: bool,
+}
+
+impl DelayFade {
+    fn new(max_delay_samples: usize, delay_samples: usize) -> Self {
+        let active = DelayLine::new(max_delay_samples, delay_samples);
+        Self {
+            next: active.clone(),
+            active,
+            mix: LinearRamp::new(1.0),
+            fading: false,
+        }
+    }
+
+    fn set_delay_samples(&mut self, delay_samples: usize, samples: usize) {
+        self.next = self.active.clone();
+        self.next.set_delay_samples(delay_samples);
+        self.mix = LinearRamp::new(0.0);
+        self.mix.set_target(1.0, samples);
+        self.fading = true;
+    }
+
+    fn process_sample(&mut self, input: f32) -> f32 {
+        if !self.fading {
+            return self.active.process_sample(input);
+        }
+        let old = self.active.process_sample(input);
+        let new = self.next.process_sample(input);
+        let mix = self.mix.next();
+        if self.mix.remaining == 0 {
+            std::mem::swap(&mut self.active, &mut self.next);
+            self.fading = false;
+        }
+        old * (1.0 - mix) + new * mix
+    }
+}
+
+struct LimiterFade {
+    active: Limiter,
+    next: Limiter,
+    mix: LinearRamp,
+    enabled: LinearRamp,
+    fading: bool,
+}
+
+impl LimiterFade {
+    fn new(lookahead_samples: usize, ceiling_db: f32, enabled: bool) -> Self {
+        let active = Limiter::new(lookahead_samples, ceiling_db);
+        Self {
+            next: active.clone(),
+            active,
+            mix: LinearRamp::new(1.0),
+            enabled: LinearRamp::new(if enabled { 1.0 } else { 0.0 }),
+            fading: false,
+        }
+    }
+
+    fn set_ceiling_db(&mut self, ceiling_db: f32, samples: usize) {
+        self.next = self.active.clone();
+        self.next.set_ceiling_db(ceiling_db);
+        self.mix = LinearRamp::new(0.0);
+        self.mix.set_target(1.0, samples);
+        self.fading = true;
+    }
+
+    fn set_enabled(&mut self, enabled: bool, samples: usize) {
+        self.enabled
+            .set_target(if enabled { 1.0 } else { 0.0 }, samples);
+    }
+
+    fn process_sample(&mut self, input: f32) -> (f32, f32) {
+        let limited = if !self.fading {
+            self.active.process_sample(input)
+        } else {
+            let old = self.active.process_sample(input);
+            let new = self.next.process_sample(input);
+            let mix = self.mix.next();
+            if self.mix.remaining == 0 {
+                std::mem::swap(&mut self.active, &mut self.next);
+                self.fading = false;
+            }
+            old * (1.0 - mix) + new * mix
+        };
+        let enabled = self.enabled.next();
+        let output = input * (1.0 - enabled) + limited * enabled;
+        let reduction = (to_db(input.abs()) - to_db(output.abs())).max(0.0) * enabled;
+        (output, reduction)
+    }
+}
+
+fn sync_input_gates(processor: &mut Processor) {
+    let solo_active = processor.project.inputs.iter().any(|input| input.solo);
+    let mut targets = [0.0_f32; INPUTS];
+    for (index, input) in processor.project.inputs.iter().enumerate().take(INPUTS) {
+        targets[index] = if input.mute || (solo_active && !input.solo) {
+            0.0
+        } else {
+            1.0
+        };
+    }
+    for (index, target) in targets.into_iter().enumerate() {
+        processor.input_gate[index].set_target(target, processor.ramp_samples);
+    }
+}
+
+fn route_enabled(project: &Project, input: usize, bus: usize) -> bool {
+    project
+        .routes
+        .iter()
+        .any(|route| route.on && usize::from(route.input) == input && usize::from(route.bus) == bus)
+}
+
+fn to_db(value: f32) -> f32 {
+    if value > 0.0 {
+        20.0 * value.log10()
+    } else {
+        -120.0
+    }
+}
+
+fn db_to_gain(value: f32) -> f32 {
+    10.0_f32.powf(value / 20.0)
+}
+
+fn complete_project(mut project: Project) -> Project {
+    let defaults = Project::default();
+    for index in project.inputs.len()..INPUTS {
+        project.inputs.push(defaults.inputs[index].clone());
+    }
+    for index in project.buses.len()..BUSES {
+        project.buses.push(defaults.buses[index].clone());
+    }
+    project
+}

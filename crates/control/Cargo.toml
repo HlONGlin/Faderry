@@ -7,3 +7,12 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+faderry-graph = { path = "../graph" }
+faderry-ipc = { path = "../ipc" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -23,6 +23,7 @@ pub enum Cmd {
     SetMute { input: u8, on: bool },
     SetSolo { input: u8, on: bool },
     SetPfl { input: u8, on: bool },
+    SetPhase { input: u8, on: bool },
     SetLowCut { input: u8, hz: f32, slope: u8 },
     SetEqBand { target: Target, band: u8, db: f32 },
     SetRoute { input: u8, bus: u8, on: bool },

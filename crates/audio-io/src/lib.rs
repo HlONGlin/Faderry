@@ -15,7 +15,8 @@ pub use unsupported::UnsupportedBackend as PlatformBackend;
 #[cfg(windows)]
 pub use wasapi::WasapiBackend as PlatformBackend;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
