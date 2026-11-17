@@ -1,0 +1,5 @@
+packages:
+  - apps/desktop
+  - apps/web-ui
+allowBuilds:
+  esbuild: true

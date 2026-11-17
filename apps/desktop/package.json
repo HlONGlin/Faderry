@@ -1,0 +1,16 @@
+{
+  "name": "faderry-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --config ../web-ui/vite.config.ts",
+    "build": "corepack pnpm --dir ../web-ui build",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.9.1",
+    "@tauri-apps/cli": "2.9.1"
+  },
+  "devDependencies": {}
+}
