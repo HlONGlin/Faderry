@@ -14,3 +14,8 @@
 - The host environment report supplied with the project records Windows 10 Pro
   19045, Rust 1.99.1, Node 24.14.1, pnpm 10.18.1, and available WASAPI
   endpoints (checked 2026-11-16).
+- Tauri build hooks use `corepack pnpm` so the same commands work in the Linux
+  container and on a Node installation that does not expose a global pnpm shim.
+- The fixed meter schema keeps the `lufs_s` field for compatibility, while the
+  UI calls the current RMS short-window approximation RMS until K-weighting and
+  gating are implemented.
