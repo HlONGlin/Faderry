@@ -39,6 +39,7 @@ pub struct AudioEngine {
     meters: Mutex<rtrb::Consumer<MeterFrame>>,
     latest_meter: Mutex<MeterFrame>,
     running: std::sync::Arc<AtomicBool>,
+    stream_error: std::sync::Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
     status: EngineStatus,
 }
@@ -87,7 +88,23 @@ impl AudioEngine {
     }
 
     pub fn status(&self) -> EngineStatus {
-        self.status.clone()
+        let mut status = self.status.clone();
+        status.running &= self.running.load(Ordering::Acquire);
+        status.running &= self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| !worker.is_finished());
+        if let Ok(error) = self.stream_error.lock() {
+            if let Some(error) = error.as_ref() {
+                status.error = Some(error.clone());
+            }
+        }
+        if !status.running && status.error.is_none() {
+            status.error = Some(
+                "The audio stream stopped unexpectedly. Reconnect the selected devices.".to_owned(),
+            );
+        }
+        status
     }
 
     pub fn meter_snapshot(&self) -> MeterFrame {
@@ -251,6 +268,8 @@ impl AudioEngine {
         }
         let running = std::sync::Arc::new(AtomicBool::new(true));
         let worker_running = std::sync::Arc::clone(&running);
+        let stream_error = std::sync::Arc::new(Mutex::new(None));
+        let worker_stream_error = std::sync::Arc::clone(&stream_error);
         let processor = Processor::new(project, sample_rate);
         let worker = thread::Builder::new()
             .name("faderry-process".to_owned())
@@ -266,6 +285,7 @@ impl AudioEngine {
                     capture_stream,
                     playback_streams,
                     worker_running,
+                    worker_stream_error,
                 )
             })?;
         Ok(Self {
@@ -273,6 +293,7 @@ impl AudioEngine {
             meters: Mutex::new(meter_rx),
             latest_meter: Mutex::new(MeterFrame::default()),
             running,
+            stream_error,
             worker: Some(worker),
             status,
         })
@@ -286,6 +307,7 @@ impl AudioEngine {
             meters: Mutex::new(meters),
             latest_meter: Mutex::new(MeterFrame::default()),
             running: std::sync::Arc::new(AtomicBool::new(false)),
+            stream_error: std::sync::Arc::new(Mutex::new(Some(error.clone()))),
             worker: None,
             status: EngineStatus {
                 running: false,
@@ -319,6 +341,7 @@ fn process_loop(
     capture_stream: Box<dyn AudioStream>,
     playback_streams: Vec<Box<dyn AudioStream>>,
     running: std::sync::Arc<AtomicBool>,
+    stream_error: std::sync::Arc<Mutex<Option<String>>>,
 ) {
     let sample_rate = processor.sample_rate;
     let mut frame = MeterFrame::default();
@@ -335,14 +358,22 @@ fn process_loop(
     let mut interval_started = Instant::now();
     let block_samples = BLOCK * input_channels;
     let mut block = [[0.0_f32; INPUTS]; BLOCK];
+    let mut last_capture = Instant::now();
     while running.load(Ordering::Acquire)
         && capture_stream.is_running()
         && playback_streams.iter().all(|stream| stream.is_running())
     {
         if capture.slots() < block_samples {
+            if last_capture.elapsed() > Duration::from_secs(3) {
+                if let Ok(mut error) = stream_error.lock() {
+                    *error = Some("No microphone samples received for 3 seconds. Check microphone access in Windows Settings and reconnect the device.".to_owned());
+                }
+                break;
+            }
             thread::sleep(Duration::from_millis(1));
             continue;
         }
+        last_capture = Instant::now();
         while let Ok(command) = commands.pop() {
             apply_command(&mut processor, command, sample_rate);
         }
@@ -428,6 +459,13 @@ fn process_loop(
             }
         }
     }
+    let error = capture_stream
+        .error()
+        .or_else(|| playback_streams.iter().find_map(|stream| stream.error()));
+    if let (Some(error), Ok(mut current)) = (error, stream_error.lock()) {
+        *current = Some(error);
+    }
+    running.store(false, Ordering::Release);
 }
 
 struct Processor {

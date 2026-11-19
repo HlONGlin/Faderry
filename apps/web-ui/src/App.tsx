@@ -7,14 +7,18 @@ import {
   SlidersHorizontal, Sun, Volume2, X, Zap,
 } from 'lucide-react'
 import {
-  getAutoStart, getDevices, getEngineStatus, getMeters, getProject, isTauri, loadProject,
+  getAutoStart, getDevices, getEngineStatus, getMeters, getMicrophoneSharingStatus, getProject, getSystemAudioStatus, isTauri, loadProject, openSoundSettings, openVirtualCablePage,
   loadProjectFrom, renameChannel, restoreProject, saveProject, saveProjectAs, setAutoStart,
-  setBusChannel, setBusDevice, setInputChannel, setInputDevice, setMiniMode, setValue,
+  setBusChannel, setBusDevice, setInputChannel, setInputDevice, setMicrophoneSharing, setMiniMode, setSystemAudioRouting, setValue,
 } from './api'
+import type { MicrophoneSharingStatus, SystemAudioStatus } from './api'
+import { MicrophoneWorkspace } from './MicrophoneWorkspace'
+import { createMicMonitorProject, type MicSelection } from './microphone'
 import { copy, type Locale } from './i18n'
 import type { Bus, DeviceLists, EngineStatus, Input, MeterFrame, Project } from './types'
 
 type View = 'mixer' | 'matrix' | 'eq'
+type WorkspaceMode = 'mic' | 'advanced'
 type Selection = { type: 'input' | 'bus'; index: number }
 type FileDialog = 'save' | 'open' | null
 
@@ -26,10 +30,13 @@ export function App() {
   const [devices, setDevices] = useState<DeviceLists | null>(null)
   const [engine, setEngine] = useState<EngineStatus | null>(null)
   const [tab, setTab] = useState<View>('mixer')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('mic')
   const [selected, setSelected] = useState<Selection>({ type: 'input', index: 0 })
   const [locale, setLocale] = useState<Locale>('zh')
   const [theme, setTheme] = useState<'dark' | 'light'>(() => localStorage.getItem('faderry-theme') === 'light' ? 'light' : 'dark')
   const [autoStart, setAutoStartState] = useState(false)
+  const [systemAudio, setSystemAudio] = useState<SystemAudioStatus>({ available: false, active: false, autoStart: false, sourceName: null, outputName: null })
+  const [microphoneSharing, setMicrophoneSharingState] = useState<MicrophoneSharingStatus>({ available: false, active: false, autoStart: false, cableName: null, defaultInputName: null })
   const [mini, setMini] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -52,14 +59,16 @@ export function App() {
   }, [])
 
   const refresh = useCallback(async () => {
-    const [nextProject, nextMeters, nextDevices, nextEngine, nextAutoStart] = await Promise.all([
-      getProject(), getMeters(), getDevices(), getEngineStatus(), getAutoStart(),
+    const [nextProject, nextMeters, nextDevices, nextEngine, nextAutoStart, nextSystemAudio, nextMicrophoneSharing] = await Promise.all([
+      getProject(), getMeters(), getDevices(), getEngineStatus(), getAutoStart(), getSystemAudioStatus(), getMicrophoneSharingStatus(),
     ])
     acceptProject(nextProject)
     setMeters(nextMeters)
     setDevices(nextDevices)
     setEngine(nextEngine)
     setAutoStartState(nextAutoStart)
+    setSystemAudio(nextSystemAudio)
+    setMicrophoneSharingState(nextMicrophoneSharing)
   }, [acceptProject])
 
   useEffect(() => {
@@ -184,6 +193,47 @@ export function App() {
     } catch (reason) { setError(String(reason)) }
   }
 
+  const setMicMonitoring = async (selection: MicSelection, enabled: boolean, shareWithApps: boolean) => {
+    const current = projectRef.current
+    if (!current || !devices) return
+    let next = current
+    if (enabled) {
+      next = createMicMonitorProject(current, devices, selection, shareWithApps)
+    } else {
+      const routes = current.routes.map(route => route.input === 0 && (route.bus === 0 || route.bus === 1) ? { ...route, on: false } : route)
+      next = {
+        ...current, routes,
+        inputs: current.inputs.map((input, index) => ({
+          ...input,
+          routes: routes.filter(route => route.on && route.input === index).map(route => route.bus),
+        })),
+      }
+    }
+    if (isTauri && (microphoneSharing.autoStart || (enabled && shareWithApps))) {
+      setMicrophoneSharingState(await setMicrophoneSharing(next, enabled && shareWithApps))
+    } else {
+      await restoreProject(next)
+    }
+    history.current = [...history.current.slice(-39), structuredClone(current)]
+    acceptProject(next)
+    setError('')
+    void getEngineStatus().then(setEngine).catch(() => undefined)
+  }
+
+  const toggleSystemAudio = async (enabled: boolean) => {
+    try {
+      setSystemAudio(await setSystemAudioRouting(enabled))
+      setError('')
+    } catch (reason) {
+      setError(String(reason))
+      try { setSystemAudio(await getSystemAudioStatus()) } catch { /* retain the last status */ }
+    }
+  }
+
+  const refreshDevices = async () => {
+    setDevices(await getDevices())
+  }
+
   const changeInputChannel = async (input: number, channel: number) => {
     try {
       const next = await setInputChannel(input, channel)
@@ -244,6 +294,7 @@ export function App() {
   }
 
   const setMiniMode = async (enabled: boolean) => {
+    setNotice('')
     try { await setMiniModeNative(enabled); setMini(enabled) }
     catch (reason) { setError(String(reason)) }
   }
@@ -285,12 +336,16 @@ export function App() {
   const selectedBus = project.buses[selected.type === 'bus' ? selected.index : 0]
   const engineName = engine?.backend ?? (isTauri ? 'Starting' : t.offline)
 
-  return <div className="app-shell" data-mini={mini}>
+  return <div className="app-shell" data-mini={mini} data-workspace={workspaceMode}>
     <header className="topbar">
       <div className="brand"><div className="brand-mark">F</div><div><strong>{t.product}</strong><span>{t.subtitle}</span></div></div>
       <button className="project-name" title={projectName} onClick={() => { const name = window.prompt(t.project, projectName); if (name?.trim()) setProjectName(name.trim()) }}>
         <span className="eyebrow">{t.project}</span><strong>{projectName}</strong><ChevronDown size={14} />
       </button>
+      {!mini && <div className="workspace-switch" role="group" aria-label={t.workspace}>
+        <button className={workspaceMode === 'mic' ? 'active' : ''} onClick={() => setWorkspaceMode('mic')}>{t.micHome}</button>
+        <button className={workspaceMode === 'advanced' ? 'active' : ''} onClick={() => setWorkspaceMode('advanced')}>{t.advancedMixer}</button>
+      </div>}
       <div className="top-actions">
         <span className={`engine-status ${engine?.running ? 'running' : 'stopped'}`} title={engine?.error ?? `${engine?.inputDevice ?? ''} → ${engine?.outputDevice ?? ''}`}><i />{engineName}</span>
         <span className="metric">{t.cpu} <b>{meters.cpuPct.toFixed(1)}%</b></span>
@@ -310,7 +365,14 @@ export function App() {
     {error && <div className="error-banner"><span>{t.error}: {error}</span><button className="icon-button" title={t.dismiss} onClick={() => setError('')}><X size={14} /></button></div>}
     {notice && <button className="toast" onClick={() => setNotice('')}><Check size={14} />{notice}<X size={12} /></button>}
 
-    {mini ? <main className="mini-panel"><div className="mini-title"><AudioLines size={16} />{project.buses[0]?.name ?? t.program}<span>{meters.buses[0]?.peakDb.toFixed(1)} dB</span></div><input aria-label={t.master} type="range" min="-24" max="12" step="0.1" value={project.buses[0]?.faderDb ?? 0} onChange={event => updateBus(0, { faderDb: Number(event.target.value) })} onDoubleClick={() => updateBus(0, { faderDb: 0 })} /><div className="mini-actions"><button className="icon-button" title={t.mute} onClick={() => updateInput(0, { mute: !project.inputs[0].mute })}>{project.inputs[0].mute ? <Volume2 size={15} /> : <Headphones size={15} />}</button><button className="icon-button" title={t.full} onClick={() => void setMiniMode(false)}><MoreHorizontal size={16} /></button></div></main> : <div className="workbench">
+    {mini ? <main className="mini-panel"><div className="mini-title"><AudioLines size={16} />{project.buses[0]?.name ?? t.program}<span>{meters.buses[0]?.peakDb.toFixed(1)} dB</span></div><input aria-label={t.master} type="range" min="-24" max="12" step="0.1" value={project.buses[0]?.faderDb ?? 0} onChange={event => updateBus(0, { faderDb: Number(event.target.value) })} onDoubleClick={() => updateBus(0, { faderDb: 0 })} /><div className="mini-actions"><button className="icon-button" title={t.mute} onClick={() => updateInput(0, { mute: !project.inputs[0].mute })}>{project.inputs[0].mute ? <Volume2 size={15} /> : <Headphones size={15} />}</button><button className="icon-button" title={t.full} onClick={() => void setMiniMode(false)}><MoreHorizontal size={16} /></button></div></main> : workspaceMode === 'mic' ? <MicrophoneWorkspace
+      project={project} devices={devices} meters={meters} engine={engine} locale={locale}
+      onGain={gainDb => updateInput(0, { gainDb })} onOutputGain={faderDb => updateBus(0, { faderDb })}
+      onMute={() => updateInput(0, { mute: !project.inputs[0].mute })}
+      onMonitor={setMicMonitoring} onOpenSoundSettings={openSoundSettings} onOpenCablePage={openVirtualCablePage}
+      systemAudio={systemAudio} onSystemAudio={toggleSystemAudio} microphoneSharing={microphoneSharing}
+      onSave={() => void doSave()} onUndo={() => void undo()} onRefresh={refreshDevices}
+    /> : <div className="workbench">
       <aside className="sidebar left-sidebar">
         <div className="sidebar-head"><span>{t.sources}</span><span className="count">{project.inputs.length}</span></div>
         <div className="section-label">INPUTS <span>{project.inputs.length}</span></div>

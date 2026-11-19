@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use faderry_control::{ControlConfig, ControlServer};
@@ -15,16 +15,539 @@ pub struct AppState {
     pub project: Arc<Mutex<Project>>,
     pub engine: Arc<Mutex<AudioEngine>>,
     pub auto_start: Arc<Mutex<bool>>,
+    system_audio: Arc<Mutex<SystemAudioPreferences>>,
+    previous_system_project: Arc<Mutex<Option<Project>>>,
+    microphone_sharing: Arc<Mutex<MicrophoneSharingPreferences>>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemAudioPreferences {
+    auto_start: bool,
+    output_device_id: Option<String>,
+    // Kept for migration from versions that routed Windows playback through VB-CABLE.
+    restore_output_id: Option<String>,
+    cable_playback_id: Option<String>,
+    cable_capture_id: Option<String>,
+    physical_output_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicrophoneSharingPreferences {
+    auto_start: bool,
+    restore_input_id: Option<String>,
+    cable_playback_id: Option<String>,
+    cable_capture_id: Option<String>,
+    shared_project: Option<Project>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemAudioStatus {
+    available: bool,
+    active: bool,
+    auto_start: bool,
+    source_name: Option<String>,
+    output_name: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicrophoneSharingStatus {
+    available: bool,
+    active: bool,
+    auto_start: bool,
+    cable_name: Option<String>,
+    default_input_name: Option<String>,
 }
 
 impl AppState {
     fn new() -> Self {
-        let project = load_from_path(&default_project_path()).unwrap_or_default();
-        let engine = AudioEngine::start(project.clone());
+        let base_project = load_from_path(&default_project_path()).unwrap_or_default();
+        let mut project = base_project.clone();
+        let mut preferences = load_system_audio_preferences();
+        let mut microphone_preferences = load_microphone_sharing_preferences();
+        let mut previous_system_project = None;
+        let devices = AudioEngine::list_devices();
+        migrate_legacy_system_audio_preferences(&mut preferences, &devices);
+        let mut microphone_start = None;
+        if microphone_preferences.auto_start {
+            if let (Some(shared_project), Some((cable_playback, cable_capture))) = (
+                microphone_preferences.shared_project.clone(),
+                find_cable_endpoints(&devices, &microphone_preferences),
+            ) {
+                if is_microphone_sharing_project(&shared_project, cable_playback)
+                    && devices.inputs.iter().any(|device| {
+                        device.id == shared_project.inputs[0].device_id
+                            && device.id != cable_capture.id
+                    })
+                {
+                    let restore_input = find_microphone_restore_endpoint(
+                        &devices,
+                        &microphone_preferences,
+                        cable_capture,
+                    );
+                    if let Some(restore_input) = restore_input {
+                        microphone_preferences.restore_input_id = Some(restore_input.id.clone());
+                        microphone_preferences.cable_playback_id = Some(cable_playback.id.clone());
+                        microphone_preferences.cable_capture_id = Some(cable_capture.id.clone());
+                        project = shared_project;
+                        microphone_start =
+                            Some((cable_capture.id.clone(), restore_input.id.clone()));
+                    }
+                }
+            }
+            if microphone_start.is_none() {
+                if let (Some(cable_id), Some(restore_id)) = (
+                    microphone_preferences.cable_capture_id.as_deref(),
+                    microphone_preferences.restore_input_id.as_deref(),
+                ) {
+                    if devices
+                        .inputs
+                        .iter()
+                        .any(|device| device.is_default && device.id == cable_id)
+                    {
+                        let _ = set_default_endpoint(restore_id);
+                    }
+                }
+            }
+        }
+        if microphone_start.is_some() && preferences.auto_start {
+            preferences = SystemAudioPreferences::default();
+            let _ = save_system_audio_preferences(&preferences);
+        }
+        if preferences.auto_start && microphone_start.is_none() {
+            if let Some((next, output)) = prepare_system_audio(&project, &devices, &preferences) {
+                preferences.output_device_id = Some(output.id.clone());
+                project = next;
+                previous_system_project = Some(base_project.clone());
+            } else {
+                preferences = SystemAudioPreferences::default();
+            }
+        }
+        let mut engine = AudioEngine::start(project.clone());
+        let engine_status = engine.status();
+        if let Some((cable_id, restore_id)) = microphone_start {
+            if engine_status.running
+                && engine_status.backend.contains("WASAPI")
+                && set_default_endpoint(&cable_id).is_ok()
+            {
+                let _ = save_microphone_sharing_preferences(&microphone_preferences);
+            } else {
+                let _ = set_default_endpoint(&restore_id);
+                project = base_project.clone();
+                engine = AudioEngine::start(project.clone());
+            }
+        }
+        if previous_system_project.is_some()
+            && (!engine_status.running || !engine_status.backend.contains("WASAPI"))
+        {
+            project = base_project.clone();
+            previous_system_project = None;
+            preferences = SystemAudioPreferences::default();
+            engine = AudioEngine::start(project.clone());
+        }
+        let _ = save_system_audio_preferences(&preferences);
+        let auto_start = auto_start_enabled();
+        if auto_start {
+            // Refresh legacy entries so moved or previously unquoted paths keep working.
+            let _ = update_auto_start(true);
+        }
         Self {
             project: Arc::new(Mutex::new(project)),
             engine: Arc::new(Mutex::new(engine)),
-            auto_start: Arc::new(Mutex::new(auto_start_enabled())),
+            auto_start: Arc::new(Mutex::new(auto_start)),
+            system_audio: Arc::new(Mutex::new(preferences)),
+            previous_system_project: Arc::new(Mutex::new(previous_system_project)),
+            microphone_sharing: Arc::new(Mutex::new(microphone_preferences)),
+        }
+    }
+}
+
+fn migrate_legacy_system_audio_preferences(
+    preferences: &mut SystemAudioPreferences,
+    devices: &DeviceLists,
+) {
+    let has_legacy_route = preferences.restore_output_id.is_some()
+        || preferences.cable_playback_id.is_some()
+        || preferences.cable_capture_id.is_some();
+    if !has_legacy_route {
+        return;
+    }
+
+    if let (Some(cable_id), Some(restore_id)) = (
+        preferences.cable_playback_id.as_deref(),
+        preferences.restore_output_id.as_deref(),
+    ) {
+        if devices
+            .outputs
+            .iter()
+            .any(|device| device.is_default && device.id == cable_id)
+        {
+            let _ = set_default_endpoint(restore_id);
+        }
+    }
+
+    let migrated = SystemAudioPreferences {
+        auto_start: preferences.auto_start,
+        output_device_id: preferences
+            .physical_output_id
+            .clone()
+            .or_else(|| preferences.restore_output_id.clone()),
+        ..SystemAudioPreferences::default()
+    };
+    *preferences = migrated;
+}
+
+fn prepare_system_audio<'a>(
+    project: &Project,
+    devices: &'a DeviceLists,
+    preferences: &SystemAudioPreferences,
+) -> Option<(Project, &'a faderry_audio_io::DeviceInfo)> {
+    let loopback = devices
+        .inputs
+        .iter()
+        .find(|device| device.id == faderry_audio_io::SYSTEM_LOOPBACK_ID)?;
+    if !devices.backend.contains("WASAPI")
+        || loopback.channels < 2
+        || project.inputs.len() < 2
+        || project.buses.is_empty()
+    {
+        return None;
+    }
+    let current_default = devices.outputs.iter().find(|device| device.is_default);
+    let output = preferences
+        .output_device_id
+        .as_deref()
+        .and_then(|id| devices.outputs.iter().find(|device| device.id == id))
+        .or_else(|| {
+            project.buses.first().and_then(|bus| {
+                devices
+                    .outputs
+                    .iter()
+                    .find(|device| device.id == bus.device_id)
+            })
+        })
+        .or(current_default)
+        .or_else(|| devices.outputs.first())?;
+
+    let mut next = project.clone();
+    for (index, input) in next.inputs.iter_mut().enumerate() {
+        input.device_id = loopback.id.clone();
+        input.channels = vec![(index % 2) as u16];
+        input.mute = index >= 2;
+        input.solo = false;
+        input.pan = if index == 0 {
+            -1.0
+        } else if index == 1 {
+            1.0
+        } else {
+            0.0
+        };
+        input.routes = if index < 2 { vec![0] } else { Vec::new() };
+    }
+    next.routes = next
+        .inputs
+        .iter()
+        .enumerate()
+        .flat_map(|(input, _)| {
+            next.buses
+                .iter()
+                .enumerate()
+                .map(move |(bus, _)| faderry_graph::Route {
+                    input: input as u8,
+                    bus: bus as u8,
+                    on: input < 2 && bus == 0,
+                })
+        })
+        .collect();
+    next.buses[0].device_id = output.id.clone();
+    next.buses[0].channels = if output.channels > 1 {
+        vec![0, 1]
+    } else {
+        vec![0]
+    };
+    next.buses[0].delay_ms = 0.0;
+    next.validate().ok()?;
+    Some((next, output))
+}
+
+fn system_audio_preferences_path() -> PathBuf {
+    default_project_path().with_file_name("system-audio.json")
+}
+
+fn microphone_sharing_preferences_path() -> PathBuf {
+    default_project_path().with_file_name("microphone-sharing.json")
+}
+
+fn load_system_audio_preferences() -> SystemAudioPreferences {
+    std::fs::read_to_string(system_audio_preferences_path())
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_system_audio_preferences(preferences: &SystemAudioPreferences) -> anyhow::Result<()> {
+    let path = system_audio_preferences_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(preferences)?)?;
+    Ok(())
+}
+
+fn load_microphone_sharing_preferences() -> MicrophoneSharingPreferences {
+    std::fs::read_to_string(microphone_sharing_preferences_path())
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+fn save_microphone_sharing_preferences(
+    preferences: &MicrophoneSharingPreferences,
+) -> anyhow::Result<()> {
+    let path = microphone_sharing_preferences_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(preferences)?)?;
+    Ok(())
+}
+
+fn find_cable_endpoints<'a>(
+    devices: &'a DeviceLists,
+    preferences: &MicrophoneSharingPreferences,
+) -> Option<(
+    &'a faderry_audio_io::DeviceInfo,
+    &'a faderry_audio_io::DeviceInfo,
+)> {
+    let cable_playback = preferences
+        .cable_playback_id
+        .as_deref()
+        .and_then(|id| devices.outputs.iter().find(|device| device.id == id))
+        .filter(|device| is_cable_playback(device))
+        .or_else(|| {
+            devices
+                .outputs
+                .iter()
+                .find(|device| is_cable_playback(device))
+        })?;
+    let cable_capture = preferences
+        .cable_capture_id
+        .as_deref()
+        .and_then(|id| devices.inputs.iter().find(|device| device.id == id))
+        .filter(|device| is_cable_capture(device))
+        .or_else(|| {
+            devices
+                .inputs
+                .iter()
+                .find(|device| is_cable_capture(device))
+        })?;
+    (cable_playback.channels >= 2 && cable_capture.channels >= 1)
+        .then_some((cable_playback, cable_capture))
+}
+
+fn find_microphone_restore_endpoint<'a>(
+    devices: &'a DeviceLists,
+    preferences: &MicrophoneSharingPreferences,
+    cable_capture: &faderry_audio_io::DeviceInfo,
+) -> Option<&'a faderry_audio_io::DeviceInfo> {
+    devices
+        .inputs
+        .iter()
+        .find(|device| device.is_default && device.id != cable_capture.id)
+        .or_else(|| {
+            preferences
+                .restore_input_id
+                .as_deref()
+                .and_then(|id| devices.inputs.iter().find(|device| device.id == id))
+        })
+}
+
+fn is_cable_playback(device: &faderry_audio_io::DeviceInfo) -> bool {
+    let name = device.name.to_ascii_lowercase();
+    name.contains("cable") && name.contains("input")
+}
+
+fn is_cable_capture(device: &faderry_audio_io::DeviceInfo) -> bool {
+    let name = device.name.to_ascii_lowercase();
+    name.contains("cable") && name.contains("output")
+}
+
+fn is_microphone_sharing_project(
+    project: &Project,
+    cable_playback: &faderry_audio_io::DeviceInfo,
+) -> bool {
+    project.inputs.first().is_some()
+        && project
+            .buses
+            .get(1)
+            .is_some_and(|bus| bus.device_id == cable_playback.id && bus.channels.len() >= 2)
+        && project
+            .routes
+            .iter()
+            .any(|route| route.input == 0 && route.bus == 1 && route.on)
+}
+
+fn restore_system_audio_output(state: &AppState) {
+    let Ok(preferences) = state
+        .system_audio
+        .lock()
+        .map(|preferences| preferences.clone())
+    else {
+        return;
+    };
+    let (Some(cable_id), Some(restore_id)) = (
+        &preferences.cable_playback_id,
+        &preferences.restore_output_id,
+    ) else {
+        return;
+    };
+    let devices = AudioEngine::list_devices();
+    if devices
+        .outputs
+        .iter()
+        .any(|device| device.id == *cable_id && device.is_default)
+    {
+        let _ = set_default_endpoint(restore_id);
+    }
+}
+
+fn restore_microphone_input(state: &AppState) {
+    let Ok(mut preferences) = state
+        .microphone_sharing
+        .lock()
+        .map(|preferences| preferences.clone())
+    else {
+        return;
+    };
+    let (Some(cable_id), Some(restore_id)) = (
+        preferences.cable_capture_id.as_deref(),
+        preferences.restore_input_id.as_deref(),
+    ) else {
+        return;
+    };
+    if let Ok(project) = state.project.lock() {
+        preferences.shared_project = Some(project.clone());
+        let _ = save_microphone_sharing_preferences(&preferences);
+    }
+    let devices = AudioEngine::list_devices();
+    if devices
+        .inputs
+        .iter()
+        .any(|device| device.id == cable_id && device.is_default)
+    {
+        let _ = set_default_endpoint(restore_id);
+    }
+}
+
+fn set_default_endpoint(endpoint_id: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows_audio::set_default_endpoint(endpoint_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint_id;
+        Err("Automatic audio endpoint routing is only available on Windows".to_owned())
+    }
+}
+
+#[cfg(windows)]
+mod windows_audio {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct Unknown {
+        vtable: *const *const c_void,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, flags: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            class: *const Guid,
+            outer: *mut c_void,
+            context: u32,
+            interface: *const Guid,
+            result: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    pub fn set_default_endpoint(endpoint_id: &str) -> Result<(), String> {
+        const CLSID_POLICY_CONFIG: Guid = Guid {
+            data1: 0x870af99c,
+            data2: 0x171d,
+            data3: 0x4f9e,
+            data4: [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
+        };
+        const IID_POLICY_CONFIG: Guid = Guid {
+            data1: 0xf8679f50,
+            data2: 0x850a,
+            data3: 0x41cf,
+            data4: [0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8],
+        };
+        let initialized = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+        if initialized < 0 && initialized != 0x80010106_u32 as i32 {
+            return Err(format!(
+                "Could not initialize Windows audio control (0x{:08x})",
+                initialized as u32
+            ));
+        }
+        let uninitialize = initialized >= 0;
+        let mut policy = std::ptr::null_mut();
+        let created = unsafe {
+            CoCreateInstance(
+                &CLSID_POLICY_CONFIG,
+                std::ptr::null_mut(),
+                0x17,
+                &IID_POLICY_CONFIG,
+                &mut policy,
+            )
+        };
+        if created < 0 {
+            if uninitialize {
+                unsafe { CoUninitialize() }
+            }
+            return Err(format!(
+                "Could not access Windows audio settings (0x{:08x})",
+                created as u32
+            ));
+        }
+        let wide: Vec<u16> = endpoint_id.encode_utf16().chain(Some(0)).collect();
+        let vtable = unsafe { (*(policy as *mut Unknown)).vtable };
+        let set_default: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+            unsafe { std::mem::transmute(*vtable.add(13)) };
+        let mut result = 0;
+        for role in 0..=2 {
+            result = unsafe { set_default(policy, wide.as_ptr(), role) };
+            if result < 0 {
+                break;
+            }
+        }
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vtable.add(2)) };
+        unsafe { release(policy) };
+        if uninitialize {
+            unsafe { CoUninitialize() }
+        }
+        if result < 0 {
+            Err(format!(
+                "Could not change the Windows default output (0x{:08x})",
+                result as u32
+            ))
+        } else {
+            Ok(())
         }
     }
 }
@@ -41,6 +564,288 @@ fn get_project(state: State<'_, AppState>) -> Result<Project, String> {
 #[tauri::command]
 fn get_audio_devices() -> DeviceLists {
     AudioEngine::list_devices()
+}
+
+#[tauri::command]
+fn get_system_audio_status(state: State<'_, AppState>) -> Result<SystemAudioStatus, String> {
+    let devices = AudioEngine::list_devices();
+    let preferences = state
+        .system_audio
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let source = devices
+        .inputs
+        .iter()
+        .find(|device| device.id == faderry_audio_io::SYSTEM_LOOPBACK_ID);
+    let project = state.project.lock().map_err(|error| error.to_string())?;
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|error| error.to_string())?
+        .status();
+    let active = preferences.auto_start
+        && engine.running
+        && engine.backend.contains("WASAPI")
+        && project
+            .inputs
+            .first()
+            .is_some_and(|input| input.device_id == faderry_audio_io::SYSTEM_LOOPBACK_ID);
+    let output_name = project.buses.first().and_then(|bus| {
+        devices
+            .outputs
+            .iter()
+            .find(|device| device.id == bus.device_id)
+            .map(|device| device.name.clone())
+    });
+    Ok(SystemAudioStatus {
+        available: source.is_some() && devices.backend.contains("WASAPI"),
+        active,
+        auto_start: preferences.auto_start,
+        source_name: source.map(|device| device.name.clone()),
+        output_name,
+    })
+}
+
+#[tauri::command]
+fn get_microphone_sharing_status(
+    state: State<'_, AppState>,
+) -> Result<MicrophoneSharingStatus, String> {
+    let devices = AudioEngine::list_devices();
+    let preferences = state
+        .microphone_sharing
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    let endpoints = find_cable_endpoints(&devices, &preferences);
+    let project = state.project.lock().map_err(|error| error.to_string())?;
+    let default_input = devices.inputs.iter().find(|device| device.is_default);
+    let active = preferences.auto_start
+        && endpoints.is_some_and(|(playback, capture)| {
+            default_input.is_some_and(|device| device.id == capture.id)
+                && is_microphone_sharing_project(&project, playback)
+        });
+    Ok(MicrophoneSharingStatus {
+        available: endpoints.is_some(),
+        active,
+        auto_start: preferences.auto_start,
+        cable_name: endpoints.map(|(playback, _)| playback.name.clone()),
+        default_input_name: default_input.map(|device| device.name.clone()),
+    })
+}
+
+#[tauri::command]
+fn set_microphone_sharing(
+    state: State<'_, AppState>,
+    project: Project,
+    enabled: bool,
+) -> Result<MicrophoneSharingStatus, String> {
+    let current_preferences = state
+        .microphone_sharing
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone();
+    if enabled {
+        if state
+            .system_audio
+            .lock()
+            .map_err(|error| error.to_string())?
+            .auto_start
+        {
+            return Err(
+                "Turn off system playback routing before sharing the processed microphone"
+                    .to_owned(),
+            );
+        }
+        let devices = AudioEngine::list_devices();
+        let (cable_playback, cable_capture) = find_cable_endpoints(&devices, &current_preferences)
+            .ok_or_else(|| {
+                "Install VB-CABLE and confirm CABLE Input and CABLE Output are available".to_owned()
+            })?;
+        if !is_microphone_sharing_project(&project, cable_playback) {
+            return Err(
+                "Route the microphone to the VB-CABLE output bus before sharing it".to_owned(),
+            );
+        }
+        if !devices
+            .inputs
+            .iter()
+            .any(|device| device.id == project.inputs[0].device_id && device.id != cable_capture.id)
+        {
+            return Err("Select a physical microphone before sharing processed audio".to_owned());
+        }
+        project.validate().map_err(|error| error.to_string())?;
+        let restore_input =
+            find_microphone_restore_endpoint(&devices, &current_preferences, cable_capture)
+                .ok_or_else(|| {
+                    "Could not determine the Windows microphone to restore".to_owned()
+                })?;
+        let mut next_preferences = current_preferences.clone();
+        next_preferences.auto_start = true;
+        next_preferences.restore_input_id = Some(restore_input.id.clone());
+        next_preferences.cable_playback_id = Some(cable_playback.id.clone());
+        next_preferences.cable_capture_id = Some(cable_capture.id.clone());
+        next_preferences.shared_project = Some(project.clone());
+        save_microphone_sharing_preferences(&next_preferences)
+            .map_err(|error| error.to_string())?;
+
+        let mut current = state.project.lock().map_err(|error| error.to_string())?;
+        let previous = current.clone();
+        if let Err(error) = replace_project(&state, &mut current, project) {
+            let _ = save_microphone_sharing_preferences(&current_preferences);
+            return Err(error);
+        }
+        if let Err(error) = save_microphone_sharing_preferences(&next_preferences) {
+            let _ = replace_project(&state, &mut current, previous);
+            let _ = save_microphone_sharing_preferences(&current_preferences);
+            return Err(error.to_string());
+        }
+        let status = state
+            .engine
+            .lock()
+            .map_err(|error| error.to_string())?
+            .status();
+        if !status.running || !status.backend.contains("WASAPI") {
+            let _ = replace_project(&state, &mut current, previous);
+            let _ = save_microphone_sharing_preferences(&current_preferences);
+            return Err("Faderry could not open the microphone and VB-CABLE. Windows settings were not changed.".to_owned());
+        }
+        if let Err(error) = set_default_endpoint(&cable_capture.id) {
+            let _ = set_default_endpoint(&restore_input.id);
+            let _ = replace_project(&state, &mut current, previous);
+            let _ = save_microphone_sharing_preferences(&current_preferences);
+            return Err(error);
+        }
+        *state
+            .microphone_sharing
+            .lock()
+            .map_err(|error| error.to_string())? = next_preferences;
+    } else {
+        let devices = AudioEngine::list_devices();
+        if let (Some(cable_id), Some(restore_id)) = (
+            current_preferences.cable_capture_id.as_deref(),
+            current_preferences.restore_input_id.as_deref(),
+        ) {
+            if devices
+                .inputs
+                .iter()
+                .any(|device| device.id == cable_id && device.is_default)
+            {
+                set_default_endpoint(restore_id)?;
+            }
+        }
+        let mut current = state.project.lock().map_err(|error| error.to_string())?;
+        let previous = current.clone();
+        if let Err(error) = replace_project(&state, &mut current, project) {
+            if current_preferences.auto_start {
+                if let Some(cable_id) = current_preferences.cable_capture_id.as_deref() {
+                    let _ = set_default_endpoint(cable_id);
+                }
+            }
+            return Err(error);
+        }
+        let cleared_preferences = MicrophoneSharingPreferences::default();
+        if let Err(error) = save_microphone_sharing_preferences(&cleared_preferences) {
+            let _ = replace_project(&state, &mut current, previous);
+            if current_preferences.auto_start {
+                if let Some(cable_id) = current_preferences.cable_capture_id.as_deref() {
+                    let _ = set_default_endpoint(cable_id);
+                }
+            }
+            return Err(error.to_string());
+        }
+        *state
+            .microphone_sharing
+            .lock()
+            .map_err(|error| error.to_string())? = cleared_preferences;
+    }
+    get_microphone_sharing_status(state)
+}
+
+#[tauri::command]
+fn set_system_audio_routing(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<SystemAudioStatus, String> {
+    if enabled {
+        if state
+            .microphone_sharing
+            .lock()
+            .map_err(|error| error.to_string())?
+            .auto_start
+        {
+            return Err(
+                "Turn off processed microphone sharing before routing system playback".to_owned(),
+            );
+        }
+        let devices = AudioEngine::list_devices();
+        let preferences = state
+            .system_audio
+            .lock()
+            .map_err(|error| error.to_string())?
+            .clone();
+        let current = state
+            .project
+            .lock()
+            .map_err(|error| error.to_string())?
+            .clone();
+        let (next, output) = prepare_system_audio(&current, &devices, &preferences)
+            .ok_or_else(|| "WASAPI system loopback capture is not available".to_owned())?;
+        let next_preferences = SystemAudioPreferences {
+            auto_start: true,
+            output_device_id: Some(output.id.clone()),
+            ..SystemAudioPreferences::default()
+        };
+        save_system_audio_preferences(&next_preferences).map_err(|error| error.to_string())?;
+        let mut project = state.project.lock().map_err(|error| error.to_string())?;
+        let previous = project.clone();
+        let applied = replace_project(&state, &mut project, next);
+        if let Err(error) = applied {
+            let _ = save_system_audio_preferences(&preferences);
+            return Err(error);
+        }
+        drop(project);
+        let engine_status = state
+            .engine
+            .lock()
+            .map_err(|error| error.to_string())?
+            .status();
+        if !engine_status.running || !engine_status.backend.contains("WASAPI") {
+            if let Ok(mut current) = state.project.lock() {
+                let _ = replace_project(&state, &mut current, previous);
+            }
+            let _ = save_system_audio_preferences(&preferences);
+            return Err(engine_status.error.unwrap_or_else(|| {
+                "Faderry could not start WASAPI system loopback capture".to_owned()
+            }));
+        }
+        *state
+            .previous_system_project
+            .lock()
+            .map_err(|error| error.to_string())? = Some(previous);
+        let mut preferences = state
+            .system_audio
+            .lock()
+            .map_err(|error| error.to_string())?;
+        *preferences = next_preferences;
+    } else {
+        if let Some(previous) = state
+            .previous_system_project
+            .lock()
+            .map_err(|error| error.to_string())?
+            .take()
+        {
+            let mut project = state.project.lock().map_err(|error| error.to_string())?;
+            replace_project(&state, &mut project, previous)?;
+        }
+        let mut preferences = state
+            .system_audio
+            .lock()
+            .map_err(|error| error.to_string())?;
+        *preferences = SystemAudioPreferences::default();
+        save_system_audio_preferences(&preferences).map_err(|error| error.to_string())?;
+    }
+    get_system_audio_status(state)
 }
 
 #[tauri::command]
@@ -269,7 +1074,17 @@ fn replace_project(
         .map_err(|error| error.to_string())?
         .replace_project(next.clone());
     *current = next.clone();
+    persist_microphone_project_if_active(state, &next);
     Ok(next)
+}
+
+fn persist_microphone_project_if_active(state: &AppState, project: &Project) {
+    if let Ok(mut preferences) = state.microphone_sharing.lock() {
+        if preferences.auto_start {
+            preferences.shared_project = Some(project.clone());
+            let _ = save_microphone_sharing_preferences(&preferences);
+        }
+    }
 }
 
 fn apply(state: State<'_, AppState>, command: Cmd) -> Result<(), String> {
@@ -283,6 +1098,7 @@ fn apply(state: State<'_, AppState>, command: Cmd) -> Result<(), String> {
         .send(command)
         .map_err(|error| error.to_string())?;
     *project = next;
+    persist_microphone_project_if_active(&state, &project);
     Ok(())
 }
 
@@ -490,6 +1306,38 @@ fn set_mini_mode(app: AppHandle, on: bool) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn open_sound_settings() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("ms-settings:sound")
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Windows sound settings are only available on Windows".to_owned())
+    }
+}
+
+#[tauri::command]
+fn open_virtual_cable_page() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("https://vb-audio.com/Cable/")
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("The VB-CABLE download page is opened from Windows".to_owned())
+    }
+}
+
 fn default_project_path() -> PathBuf {
     if let Ok(path) = std::env::var("APPDATA") {
         return PathBuf::from(path).join("Faderry").join("project.json");
@@ -529,6 +1377,7 @@ fn update_auto_start(on: bool) -> Result<(), String> {
         let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         if on {
             let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            let command = windows_startup_command(&executable);
             let status = std::process::Command::new("reg")
                 .args([
                     "add",
@@ -538,7 +1387,7 @@ fn update_auto_start(on: bool) -> Result<(), String> {
                     "/t",
                     "REG_SZ",
                     "/d",
-                    executable.to_string_lossy().as_ref(),
+                    command.as_str(),
                     "/f",
                 ])
                 .status()
@@ -572,6 +1421,12 @@ fn update_auto_start(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn windows_startup_command(executable: &Path) -> String {
+    // The Run key is parsed as a command line, so quote paths such as Program Files.
+    format!("\"{}\"", executable.display())
+}
+
 #[cfg(not(windows))]
 fn autostart_path() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
@@ -602,12 +1457,16 @@ fn load_from_path(path: &PathBuf) -> anyhow::Result<Project> {
 
 pub fn run() {
     let state = AppState::new();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_project,
             get_audio_devices,
+            get_system_audio_status,
+            set_system_audio_routing,
+            get_microphone_sharing_status,
+            set_microphone_sharing,
             get_meters,
             get_engine_status,
             get_auto_start,
@@ -634,6 +1493,8 @@ pub fn run() {
             save_project_as,
             load_project,
             load_project_from,
+            open_sound_settings,
+            open_virtual_cable_page,
             set_auto_start,
             set_mini_mode
         ])
@@ -766,6 +1627,213 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Faderry");
+        .build(tauri::generate_context!())
+        .expect("error while building Faderry");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(state) = app.try_state::<AppState>() {
+                restore_system_audio_output(&state);
+                restore_microphone_input(&state);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod system_audio_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_startup_command_quotes_paths_with_spaces() {
+        let executable = PathBuf::from(r"C:\Program Files\Faderry\faderry-desktop.exe");
+        assert_eq!(
+            windows_startup_command(&executable),
+            r#""C:\Program Files\Faderry\faderry-desktop.exe""#
+        );
+    }
+
+    fn devices(default_is_cable: bool) -> DeviceLists {
+        DeviceLists {
+            inputs: vec![faderry_audio_io::DeviceInfo {
+                id: faderry_audio_io::SYSTEM_LOOPBACK_ID.to_owned(),
+                name: "System Audio (WASAPI loopback)".to_owned(),
+                channels: 2,
+                is_default: false,
+                default_sr: 48_000,
+            }],
+            outputs: vec![
+                faderry_audio_io::DeviceInfo {
+                    id: "speaker".to_owned(),
+                    name: "Headphones".to_owned(),
+                    channels: 2,
+                    is_default: !default_is_cable,
+                    default_sr: 48_000,
+                },
+                faderry_audio_io::DeviceInfo {
+                    id: "cable-playback".to_owned(),
+                    name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+                    channels: 2,
+                    is_default: default_is_cable,
+                    default_sr: 48_000,
+                },
+            ],
+            backend: "WASAPI shared".to_owned(),
+        }
+    }
+
+    fn microphone_devices(default_is_cable: bool) -> DeviceLists {
+        DeviceLists {
+            inputs: vec![
+                faderry_audio_io::DeviceInfo {
+                    id: "mic".to_owned(),
+                    name: "USB Microphone".to_owned(),
+                    channels: 1,
+                    is_default: !default_is_cable,
+                    default_sr: 48_000,
+                },
+                faderry_audio_io::DeviceInfo {
+                    id: "cable-capture".to_owned(),
+                    name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+                    channels: 2,
+                    is_default: default_is_cable,
+                    default_sr: 48_000,
+                },
+            ],
+            outputs: vec![
+                faderry_audio_io::DeviceInfo {
+                    id: "speaker".to_owned(),
+                    name: "Headphones".to_owned(),
+                    channels: 2,
+                    is_default: true,
+                    default_sr: 48_000,
+                },
+                faderry_audio_io::DeviceInfo {
+                    id: "cable-playback".to_owned(),
+                    name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+                    channels: 2,
+                    is_default: false,
+                    default_sr: 48_000,
+                },
+            ],
+            backend: "WASAPI shared".to_owned(),
+        }
+    }
+
+    fn microphone_share_project() -> Project {
+        let mut project = Project::default();
+        project.inputs[0].device_id = "mic".to_owned();
+        project.buses[1].device_id = "cable-playback".to_owned();
+        project.buses[1].channels = vec![0, 1];
+        project.routes.push(faderry_graph::Route {
+            input: 0,
+            bus: 1,
+            on: true,
+        });
+        project
+    }
+
+    #[test]
+    fn system_loopback_uses_the_default_output_without_changing_it() {
+        let original = Project::default();
+        let device_lists = devices(false);
+        let next =
+            prepare_system_audio(&original, &device_lists, &SystemAudioPreferences::default())
+                .unwrap();
+        let (project, output) = next;
+        assert_eq!(output.id, "speaker");
+        assert!(project
+            .inputs
+            .iter()
+            .all(|input| input.device_id == faderry_audio_io::SYSTEM_LOOPBACK_ID));
+        assert_eq!(project.inputs[0].channels, [0]);
+        assert_eq!(project.inputs[1].channels, [1]);
+        assert_eq!(project.inputs[0].pan, -1.0);
+        assert_eq!(project.inputs[1].pan, 1.0);
+        assert_eq!(project.routes.iter().filter(|route| route.on).count(), 2);
+        assert_eq!(project.buses[0].device_id, "speaker");
+        assert_eq!(original.inputs[0].device_id, "null-input");
+    }
+
+    #[test]
+    fn system_loopback_keeps_the_saved_output_if_it_is_not_the_default() {
+        let preferences = SystemAudioPreferences {
+            output_device_id: Some("speaker".to_owned()),
+            ..SystemAudioPreferences::default()
+        };
+        let device_lists = devices(true);
+        let route = prepare_system_audio(&Project::default(), &device_lists, &preferences).unwrap();
+        assert_eq!(route.1.id, "speaker");
+    }
+
+    #[test]
+    fn system_loopback_requires_a_stereo_wasapi_capture_source() {
+        let mut missing = devices(false);
+        missing.inputs.clear();
+        assert!(prepare_system_audio(
+            &Project::default(),
+            &missing,
+            &SystemAudioPreferences::default()
+        )
+        .is_none());
+        let mut mono = devices(false);
+        mono.inputs[0].channels = 1;
+        assert!(prepare_system_audio(
+            &Project::default(),
+            &mono,
+            &SystemAudioPreferences::default()
+        )
+        .is_none());
+        let mut unsupported_backend = devices(false);
+        unsupported_backend.backend = "Null".to_owned();
+        assert!(prepare_system_audio(
+            &Project::default(),
+            &unsupported_backend,
+            &SystemAudioPreferences::default()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn microphone_share_routes_processed_mic_to_cable_and_keeps_headphones() {
+        let devices = microphone_devices(false);
+        let preferences = MicrophoneSharingPreferences::default();
+        let (playback, capture) = find_cable_endpoints(&devices, &preferences).unwrap();
+        let restore = find_microphone_restore_endpoint(&devices, &preferences, capture).unwrap();
+        let project = microphone_share_project();
+
+        assert_eq!(playback.id, "cable-playback");
+        assert_eq!(capture.id, "cable-capture");
+        assert_eq!(restore.id, "mic");
+        assert!(is_microphone_sharing_project(&project, playback));
+        assert_eq!(project.buses[0].device_id, "null-output");
+    }
+
+    #[test]
+    fn microphone_share_recovers_original_mic_when_cable_is_still_default() {
+        let devices = microphone_devices(true);
+        let preferences = MicrophoneSharingPreferences {
+            restore_input_id: Some("mic".to_owned()),
+            cable_capture_id: Some("cable-capture".to_owned()),
+            ..MicrophoneSharingPreferences::default()
+        };
+        let (_, capture) = find_cable_endpoints(&devices, &preferences).unwrap();
+
+        assert_eq!(
+            find_microphone_restore_endpoint(&devices, &preferences, capture)
+                .unwrap()
+                .id,
+            "mic"
+        );
+    }
+
+    #[test]
+    fn microphone_share_requires_the_cable_output_bus_route() {
+        let devices = microphone_devices(false);
+        let playback = &devices.outputs[1];
+        let mut project = microphone_share_project();
+        project.routes.retain(|route| route.bus != 1);
+
+        assert!(!is_microphone_sharing_project(&project, playback));
+    }
 }

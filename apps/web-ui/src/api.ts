@@ -4,16 +4,51 @@ import type { DeviceLists, EngineStatus, MeterFrame, Project } from './types'
 
 export const isTauri = '__TAURI_INTERNALS__' in window
 
+export type SystemAudioStatus = {
+  available: boolean; active: boolean; autoStart: boolean
+  sourceName: string | null; outputName: string | null
+}
+
+export type MicrophoneSharingStatus = {
+  available: boolean; active: boolean; autoStart: boolean
+  cableName: string | null; defaultInputName: string | null
+}
+
 export async function getProject(): Promise<Project> {
   return isTauri ? invoke<Project>('get_project') : demoProject()
 }
 
 export async function getMeters(): Promise<MeterFrame> {
-  return isTauri ? invoke<MeterFrame>('get_meters') : demoMeters()
+  if (!isTauri) return demoMeters()
+  return normalizeMeters(await invoke<RawMeterFrame>('get_meters'))
 }
 
 export async function getDevices(): Promise<DeviceLists> {
   return isTauri ? invoke<DeviceLists>('get_audio_devices') : demoDevices()
+}
+
+export async function getSystemAudioStatus(): Promise<SystemAudioStatus> {
+  return isTauri
+    ? invoke<SystemAudioStatus>('get_system_audio_status')
+    : { available: false, active: false, autoStart: false, sourceName: null, outputName: null }
+}
+
+export async function setSystemAudioRouting(enabled: boolean): Promise<SystemAudioStatus> {
+  return isTauri
+    ? invoke<SystemAudioStatus>('set_system_audio_routing', { enabled })
+    : { available: false, active: false, autoStart: false, sourceName: null, outputName: null }
+}
+
+export async function getMicrophoneSharingStatus(): Promise<MicrophoneSharingStatus> {
+  return isTauri
+    ? invoke<MicrophoneSharingStatus>('get_microphone_sharing_status')
+    : { available: false, active: false, autoStart: false, cableName: null, defaultInputName: null }
+}
+
+export async function setMicrophoneSharing(project: Project, enabled: boolean): Promise<MicrophoneSharingStatus> {
+  return isTauri
+    ? invoke<MicrophoneSharingStatus>('set_microphone_sharing', { project, enabled })
+    : { available: false, active: false, autoStart: false, cableName: null, defaultInputName: null }
 }
 
 export async function getEngineStatus(): Promise<EngineStatus> {
@@ -78,6 +113,14 @@ export async function setMiniMode(on: boolean): Promise<void> {
   if (isTauri) await invoke('set_mini_mode', { on })
 }
 
+export async function openSoundSettings(): Promise<void> {
+  if (isTauri) await invoke('open_sound_settings')
+}
+
+export async function openVirtualCablePage(): Promise<void> {
+  if (isTauri) await invoke('open_virtual_cable_page')
+}
+
 export function demoProject(): Project {
   const eq = () => ({ bands: Array.from({ length: 31 }, () => 0) })
   return {
@@ -111,5 +154,34 @@ function demoMeters(): MeterFrame {
     })), buses: Array.from({ length: 8 }, (_, i) => ({
       peakDb: i === 0 ? -10 + Math.sin(t * 1.7) * 5 : -60, holdDb: -8, lufsS: -18, grDb: -1,
     })), xruns: 0, cpuPct: 3.4,
+  }
+}
+
+type RawMeterFrame = Omit<MeterFrame, 'inputs' | 'buses' | 'cpuPct'> & {
+  inputs: { peakDb?: number; peak_db?: number; holdDb?: number; hold_db?: number }[]
+  buses: {
+    peakDb?: number; peak_db?: number; holdDb?: number; hold_db?: number
+    lufsS?: number; lufs_s?: number; grDb?: number; gr_db?: number
+  }[]
+  cpuPct?: number
+  cpu_pct?: number
+}
+
+function normalizeMeters(frame: RawMeterFrame): MeterFrame {
+  const hasSamples = frame.seq > 0
+  return {
+    seq: frame.seq,
+    inputs: frame.inputs.map(peak => ({
+      peakDb: hasSamples ? peak.peakDb ?? peak.peak_db ?? -120 : -120,
+      holdDb: hasSamples ? peak.holdDb ?? peak.hold_db ?? -120 : -120,
+    })),
+    buses: frame.buses.map(bus => ({
+      peakDb: hasSamples ? bus.peakDb ?? bus.peak_db ?? -120 : -120,
+      holdDb: hasSamples ? bus.holdDb ?? bus.hold_db ?? -120 : -120,
+      lufsS: hasSamples ? bus.lufsS ?? bus.lufs_s ?? -120 : -120,
+      grDb: bus.grDb ?? bus.gr_db ?? 0,
+    })),
+    xruns: frame.xruns,
+    cpuPct: frame.cpuPct ?? frame.cpu_pct ?? 0,
   }
 }

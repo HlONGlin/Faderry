@@ -1,0 +1,110 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.workspace-switch { display: flex; flex: 0 0 auto; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-0); }
+.workspace-switch button { padding: 7px 12px; border-radius: 4px; background: transparent; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.workspace-switch button.active { background: var(--bg-3); color: var(--text); box-shadow: 0 1px 4px #0002; }
+.app-shell[data-workspace="mic"] .topbar { gap: 20px; }
+.app-shell[data-workspace="mic"] .topbar .metric { display: none; }
+.app-shell[data-workspace="mic"] .project-name { min-width: 120px; }
+.app-shell[data-workspace="mic"] .project-name strong { max-width: 130px; }
+.microphone-workspace { width: 100%; min-height: 0; overflow: auto; padding: 34px clamp(24px, 4vw, 64px) 28px; scrollbar-width: thin; scrollbar-color: var(--bg-3) transparent; }
+.microphone-heading { max-width: 1260px; display: flex; gap: 20px; align-items: center; justify-content: space-between; margin: 0 auto 26px; }
+.microphone-heading .eyebrow { font-size: 11px; color: var(--signal); }
+.microphone-heading h1 { margin: 8px 0 10px; font-size: 28px; font-weight: 650; letter-spacing: 0; line-height: 1.4; }
+.microphone-heading p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.microphone-actions { display: flex; flex: 0 0 auto; gap: 8px; }
+.microphone-header-tools { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; flex: 0 0 auto; }
+.microphone-setup-notice { max-width: 1260px; margin: -8px auto 18px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.microphone-workspace .secondary-button { min-height: 34px; padding: 0 11px; font-size: 12px; gap: 7px; }
+.microphone-workspace button:disabled { cursor: default; opacity: .45; }
+.microphone-workspace select:disabled, .microphone-workspace input:disabled { opacity: .5; }
+.microphone-cards { display: grid; grid-template-columns: minmax(230px, .95fr) minmax(270px, 1.2fr) minmax(240px, 1fr); gap: 18px; max-width: 1260px; margin: 0 auto; }
+.microphone-card { min-width: 0; padding: 24px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-1); }
+.microphone-step { display: flex; align-items: center; gap: 9px; margin-bottom: 28px; color: var(--muted); }
+.microphone-step > span { display: grid; place-items: center; width: 25px; height: 25px; flex: 0 0 auto; margin-right: 1px; border-radius: 50%; background: var(--bg-3); color: var(--text); font-size: 12px; }
+.microphone-step h2 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; line-height: 1.4; }
+.simple-device { display: block; margin-bottom: 17px; }
+.simple-device > span { display: block; margin-bottom: 9px; color: var(--muted); font-size: 12px; }
+.simple-device select { width: 100%; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); color: var(--text); font-size: 12px; text-overflow: ellipsis; }
+.simple-device.channel-device select { max-width: 150px; height: 34px; }
+.microphone-help { margin: 14px 0; font-size: 12px; color: var(--muted); line-height: 1.8; overflow-wrap: anywhere; }
+.device-refresh { display: inline-flex; gap: 7px; align-items: center; margin-top: 8px; padding: 6px 0; background: transparent; color: var(--signal); font-size: 12px; }
+.gain-card { border-color: color-mix(in srgb, var(--signal) 45%, var(--line)); background: linear-gradient(155deg, color-mix(in srgb, var(--signal) 6%, var(--bg-1)), var(--bg-1) 65%); }
+.microphone-gain { display: flex; align-items: baseline; justify-content: space-between; margin: 6px 0 24px; }
+.microphone-gain > output { font-size: 52px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -2px; }
+.microphone-gain small { margin-left: 8px; color: var(--muted); font-size: 15px; font-weight: 400; letter-spacing: 0; }
+.microphone-gain > span { font-size: 12px; color: var(--muted); }
+.microphone-slider { width: 100%; margin: 0; accent-color: var(--signal); cursor: pointer; }
+.microphone-slider-scale { position: relative; display: flex; justify-content: space-between; margin-top: 8px; color: var(--muted); font-size: 10px; }
+.microphone-slider-scale span:nth-child(2) { position: absolute; left: 66.6667%; transform: translateX(-50%); }
+.microphone-quick-actions { display: flex; gap: 8px; margin: 16px 0 24px; }
+.microphone-quick-actions .secondary-button:first-child { color: var(--signal); border-color: color-mix(in srgb, var(--signal) 35%, var(--line)); }
+.microphone-level { margin-top: 18px; }
+.microphone-level > div:first-child { display: flex; gap: 8px; justify-content: space-between; margin-bottom: 8px; color: var(--muted); font-size: 11px; }
+.microphone-level output { color: var(--text); font-variant-numeric: tabular-nums; }
+.microphone-level-track { height: 7px; overflow: hidden; border-radius: 4px; background: var(--bg-3); }
+.microphone-level-track i { display: block; height: 100%; border-radius: inherit; background: var(--ok); transition: width 60ms linear; }
+.microphone-level-track.clipping i { background: var(--danger); }
+.microphone-mute { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin-top: 20px; padding: 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-2); color: var(--text); font-size: 12px; }
+.microphone-mute.muted { border-color: var(--danger); color: var(--danger); background: color-mix(in srgb, var(--danger) 9%, var(--bg-1)); }
+.headphone-volume { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 20px 0 12px; color: var(--muted); font-size: 12px; }
+.headphone-volume output { color: var(--text); font-variant-numeric: tabular-nums; }
+.microphone-monitor { max-width: 1260px; margin: 20px auto 0; padding: 22px 26px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-1); }
+.microphone-monitor-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
+.microphone-state { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.microphone-state i { display: inline-block; width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: var(--muted); }
+.microphone-state.active { color: var(--ok); }
+.microphone-state.active i { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 9%, transparent); }
+.microphone-monitor-button.primary-button { min-width: 200px; min-height: 43px; padding: 0 20px; gap: 8px; border-radius: 6px; font-size: 13px; }
+.microphone-monitor-button.monitoring { border-color: var(--line); background: var(--bg-2); color: var(--text); }
+.microphone-signal-path { display: flex; flex-wrap: wrap; align-items: center; gap: 13px; margin-top: 21px; color: var(--muted); }
+.microphone-signal-path > span { display: flex; align-items: center; gap: 7px; max-width: 270px; overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.microphone-signal-path > svg { color: var(--signal); flex: 0 0 auto; }
+.microphone-monitor p { margin: 15px 0 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.microphone-monitor .microphone-route-note { margin-top: 5px; font-size: 11px; }
+.system-audio-control { max-width: 1260px; display: flex; align-items: center; justify-content: space-between; gap: 28px; margin: 20px auto 0; padding: 22px 24px; border: 1px solid color-mix(in srgb, var(--signal) 42%, var(--line)); border-radius: 7px; background: color-mix(in srgb, var(--signal) 5%, var(--bg-1)); }
+.system-audio-copy { min-width: 0; }
+.system-audio-copy h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.system-audio-copy p { max-width: 790px; margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.system-audio-copy small { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+.system-audio-actions { display: flex; flex: 0 0 auto; flex-direction: column; align-items: stretch; gap: 8px; min-width: 205px; }
+.system-audio-actions .primary-button { min-height: 40px; padding: 0 14px; border-radius: 6px; font-size: 12px; }
+.system-audio-actions .secondary-button { justify-content: center; }
+.system-audio-state { display: flex; align-items: center; justify-content: center; gap: 7px; color: var(--muted); font-size: 11px; }
+.system-audio-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.system-audio-state.active { color: var(--ok); }
+.system-audio-state.active i { background: var(--ok); }
+.app-sharing { max-width: 1260px; margin: 20px auto 0; padding: 20px 24px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-1); }
+.app-sharing-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.app-sharing-heading h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.app-sharing-heading p, .app-sharing-limit { max-width: 760px; margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.app-sharing-toggle { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; color: var(--text); font-size: 12px; }
+.app-sharing-toggle input { width: 16px; height: 16px; accent-color: var(--signal); }
+.app-sharing-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; margin-top: 17px; }
+.app-sharing-controls .simple-device { width: min(100%, 380px); margin: 0; }
+.app-sharing-controls .secondary-button { min-height: 40px; }
+.app-sharing-limit { margin-top: 12px; }
+.microphone-warning, .microphone-monitor .microphone-warning { color: var(--warn); font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.microphone-footnote { display: flex; align-items: flex-start; gap: 10px; max-width: 1260px; margin: 19px auto 0; padding: 0 2px; color: var(--muted); font-size: 11px; line-height: 1.8; }
+.microphone-footnote > svg { flex: 0 0 auto; margin-top: 2px; }
+.microphone-footnote small { display: block; margin-top: 3px; font-size: 11px; }
+@media (max-width: 1180px) {
+  .microphone-heading h1 { font-size: 24px; }
+  .microphone-workspace { padding: 25px 24px; }
+  .microphone-cards { gap: 12px; grid-template-columns: minmax(220px, 1fr) minmax(260px, 1.15fr) minmax(220px, 1fr); }
+  .microphone-card { padding: 18px; }
+  .app-shell[data-workspace="mic"] .brand { min-width: 135px; }
+  .app-shell[data-workspace="mic"] .project-name { display: none; }
+}
+@media (max-width: 720px) {
+  .system-audio-control { align-items: stretch; flex-direction: column; gap: 16px; padding: 18px; }
+  .system-audio-actions { min-width: 0; }
+  .app-sharing { padding: 18px; }
+  .app-sharing-heading { align-items: flex-start; flex-direction: column; }
+  .app-sharing-toggle { white-space: normal; }
+  .app-sharing-controls { align-items: stretch; flex-direction: column; }
+  .app-sharing-controls .simple-device { width: 100%; }
+  .app-sharing-controls .secondary-button { justify-content: center; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .microphone-level-track i { transition: none; }
+}

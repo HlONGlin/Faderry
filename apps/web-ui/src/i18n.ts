@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 export const copy = {
   zh: {
+    workspace: '工作区', micHome: '麦克风', advancedMixer: '高级混音',
     liveInputs: '实时输入', outputBuses: '输出总线', routing: '路由', signalMatrix: '信号矩阵', inputBus: '输入 / 总线', inputToBus: '输入 × 总线', inputEq: '输入 EQ', busEq: '总线 EQ', graphicEq: '31 段图示 EQ', range: '范围', rms: 'RMS',
     product: 'Faderry', subtitle: '推子坊音频混音器', project: '工程', sources: '输入', buses: '总线',
     inspector: '检查器', mixer: '混音台', matrix: '路由矩阵', eq: '图形均衡', save: '保存', saveAs: '另存为',
@@ -16,6 +17,7 @@ export const copy = {
     noScene: '当前工程没有可切换的场景', master: '主推子', compact: '紧凑视图',
   },
   en: {
+    workspace: 'Workspace', micHome: 'Microphone', advancedMixer: 'Advanced mixer',
     liveInputs: 'Live inputs', outputBuses: 'Output buses', routing: 'Routing', signalMatrix: 'Signal matrix', inputBus: 'Input / bus', inputToBus: 'Input × bus', inputEq: 'Input EQ', busEq: 'Bus EQ', graphicEq: '31-band graphic EQ', range: 'Range', rms: 'RMS',
     product: 'Faderry', subtitle: 'Open-source audio mixer', project: 'Project', sources: 'Inputs', buses: 'Buses',
     inspector: 'Inspector', mixer: 'Mixer', matrix: 'Routing matrix', eq: 'Graphic EQ', save: 'Save', saveAs: 'Save as',

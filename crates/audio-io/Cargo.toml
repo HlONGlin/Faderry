@@ -16,3 +16,4 @@ serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cpal.workspace = true
+wasapi = "=0.27.0"

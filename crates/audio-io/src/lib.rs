@@ -15,6 +15,8 @@ pub use unsupported::UnsupportedBackend as PlatformBackend;
 #[cfg(windows)]
 pub use wasapi::WasapiBackend as PlatformBackend;
 
+pub const SYSTEM_LOOPBACK_ID: &str = "faderry:system-audio-loopback";
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
@@ -50,6 +52,9 @@ pub trait AudioBackend: Send + Sync {
 pub trait AudioStream: Send {
     fn stop(&mut self);
     fn is_running(&self) -> bool;
+    fn error(&self) -> Option<String> {
+        None
+    }
 }
 
 pub(crate) struct ThreadStream {

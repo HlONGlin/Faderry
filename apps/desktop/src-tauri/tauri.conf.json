@@ -30,7 +30,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "category": "AudioVideo",
+    "category": "Utility",
     "shortDescription": "Windows audio mixer and routing application",
     "longDescription": "Faderry is an open-source audio mixer and routing application.",
     "windows": {

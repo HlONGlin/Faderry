@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Faderry
 
+中文用户教程：[Markdown](docs/Faderry_用户使用教程.md) · [离线阅读及打印版 HTML](docs/Faderry_用户使用教程.html)。HTML 文件可下载后双击打开。
+
 Faderry is a Windows-first, open-source real-time audio mixer and routing
 desktop application. The engine is Rust, the desktop shell is Tauri 2, and the
 workbench UI is React and TypeScript.

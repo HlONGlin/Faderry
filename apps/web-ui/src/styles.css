@@ -230,7 +230,8 @@ h1 { margin: 4px 0 0; font-size: 19px; font-weight: 650; }
 .mini-title span { margin-left: auto; color: var(--text); font-size: 9px; font-variant-numeric: tabular-nums; }
 .mini-panel > input { width: 100%; accent-color: var(--signal); }
 .mini-actions { display: flex; gap: 4px; }
-.app-shell[data-mini="true"] { grid-template-rows: 42px minmax(0, 1fr) 22px; }
+body:has(.app-shell[data-mini="true"]) { min-width: 0; min-height: 0; }
+.app-shell[data-mini="true"] { min-height: 0; grid-template-rows: 42px minmax(0, 1fr) 22px; }
 .app-shell[data-mini="true"] .topbar { padding: 0 12px; }
 .app-shell[data-mini="true"] .brand span, .app-shell[data-mini="true"] .project-name, .app-shell[data-mini="true"] .top-actions .engine-status, .app-shell[data-mini="true"] .top-actions .metric, .app-shell[data-mini="true"] .top-actions .icon-button:not(:last-child) { display: none; }
 .app-shell[data-mini="true"] .brand-mark { width: 24px; height: 24px; font-size: 15px; }
