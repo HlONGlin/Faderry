@@ -14,6 +14,28 @@ An open-source Windows mixer for boosting a microphone, monitoring it in headpho
 - Default-project autosave approximately every two seconds, tray, mini mode, single-instance activation, login startup, and audio recovery attempts.
 - Local HTTP control at `127.0.0.1:8737`, the `fad` CLI, Chinese/English, and light/dark themes.
 
+## Screenshots
+
+Captured from the actual v0.1.0 frontend with built-in demo devices and simulated meters; no live audio devices are connected. The screenshots use the Chinese UI. Click an image to view it at full resolution.
+
+### Microphone workspace · Dark theme
+
+Device selection, microphone gain, headphone volume, and sharing controls in one workspace.
+
+![Faderry microphone workspace in dark mode, showing device selection, gain, headphone mute, and sharing controls](docs/screenshots/microphone-dark.png)
+
+### Advanced mixer · Eight inputs and eight buses
+
+Input and bus meters, faders, and the selected channel's inspector.
+
+![Faderry advanced mixer in dark mode with eight inputs, eight output buses, and the channel inspector](docs/screenshots/mixer-dark.png)
+
+### 31-band graphic EQ · Light theme
+
+Per-channel EQ with channel parameters and routing controls in the inspector.
+
+![Faderry 31-band graphic equalizer in light mode with channel parameters on the right](docs/screenshots/equalizer-light.png)
+
 ## Get started
 
 Download the Windows x64 installer or portable ZIP from [Releases](https://github.com/HlONGlin/Faderry/releases). Extract the portable version and run `Faderry.exe`. Microsoft Edge WebView2 Runtime is required.

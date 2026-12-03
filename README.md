@@ -17,6 +17,28 @@ Faderry 是面向 Windows 的开源实时音频混音与路由桌面应用。日
 - **脚本控制**：本机 HTTP 接口 `127.0.0.1:8737` 与 `fad` CLI。
 - **中文 / English、浅色 / 深色主题**。
 
+## 界面预览
+
+以下截图来自 v0.1.0 的真实前端界面，使用内置演示设备与模拟电平展示，不代表已连接真实音频设备。点击图片可查看原图。
+
+### 麦克风首页 · 深色主题
+
+设备选择、麦克风增益、耳机音量与共享入口集中在一页。
+
+![Faderry 深色麦克风首页：设备选择、增益、耳机静音与共享入口](docs/screenshots/microphone-dark.png)
+
+### 高级混音 · 8 路输入与 8 条总线
+
+同时查看输入、输出总线、电平、推子和所选通道的检查器。
+
+![Faderry 深色高级混音台：8 路输入、8 条输出总线及通道检查器](docs/screenshots/mixer-dark.png)
+
+### 31 段图形均衡器 · 浅色主题
+
+为所选输入或总线调整 EQ，右侧保留通道参数与路由控制。
+
+![Faderry 浅色图形均衡器：31 个频段及右侧通道参数](docs/screenshots/equalizer-light.png)
+
 ## 下载与开始使用
 
 前往 [Releases](https://github.com/HlONGlin/Faderry/releases) 下载 Windows x64 安装包或便携包。便携包解压后运行 `Faderry.exe`，可选命令行工具为 `fad.exe`。界面依赖 Microsoft Edge WebView2 Runtime，安装版会在需要时引导安装。
