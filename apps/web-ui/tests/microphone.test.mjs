@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createMicMonitorProject, isMicSharedWithApps, isSingleMicMonitor } from '../src/microphone.ts'
+import { createMicMonitorProject, isMicSharedWithApps, isSingleMicMonitor, sortVirtualCableOutputs } from '../src/microphone.ts'
 
 globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => undefined } }
 const { demoProject } = await import('../src/api.ts')
@@ -36,7 +36,8 @@ test('one microphone is heard once, with foreign solo cleared and the old mix in
   assert.deepEqual(next.inputs.map(input => input.routes), [[0], [], [], [], [], [], [], []])
   assert.deepEqual(next.inputs[0].eq, before.inputs[0].eq)
   assert.equal(next.buses[0].delayMs, 0)
-  assert.equal(next.buses[0].faderDb, 0)
+  // The user's headphone level is kept when monitoring (re)starts.
+  assert.equal(next.buses[0].faderDb, 6)
   assert.deepEqual(next.buses[0].channels, [0, 1])
   assert.deepEqual(next.buses.slice(1), before.buses.slice(1))
   assert.equal(isSingleMicMonitor(original), false)
@@ -95,3 +96,11 @@ test('projects with fewer channels use valid route indices and retain microphone
   assert.equal(isSingleMicMonitor(next), true)
 })
 
+test('CABLE Input is preferred over the 16 channel cable, which has no matching microphone', () => {
+  const sorted = sortVirtualCableOutputs([
+    { name: 'Speakers' },
+    { name: 'CABLE In 16ch (VB-Audio Virtual Cable)' },
+    { name: 'CABLE Input (VB-Audio Virtual Cable)' },
+  ])
+  assert.deepEqual(sorted.map(device => device.name), ['CABLE Input (VB-Audio Virtual Cable)', 'CABLE In 16ch (VB-Audio Virtual Cable)'])
+})

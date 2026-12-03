@@ -243,3 +243,5 @@ body:has(.app-shell[data-mini="true"]) { min-width: 0; min-height: 0; }
   .topbar { gap: 16px; }
   .top-actions { gap: 8px; }
 }
+.mini-button { display: inline-grid; place-items: center; }
+.bus-strip.muted .meter, .bus-strip.muted .fader { opacity: 0.45; }

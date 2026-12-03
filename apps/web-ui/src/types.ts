@@ -6,7 +6,7 @@ export type Input = {
   eq: Eq; routes: number[]
 }
 export type Bus = {
-  id: string; name: string; deviceId: string; channels: number[]; delayMs: number; faderDb: number;
+  id: string; name: string; deviceId: string; channels: number[]; delayMs: number; faderDb: number; mute: boolean;
   eq: Eq; limiter: { on: boolean; ceilingDbtp: number }
 }
 export type Project = {

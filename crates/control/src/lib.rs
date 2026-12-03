@@ -67,6 +67,7 @@ impl ControlServer {
             .route("/api/v1/ch/{name}/route", post(set_route))
             .route("/api/v1/bus/{bus}/delay", post(set_bus_delay))
             .route("/api/v1/bus/{bus}/fader", post(set_bus_fader))
+            .route("/api/v1/bus/{bus}/mute", post(set_bus_mute))
             .route("/api/v1/bus/{bus}/limiter", post(set_bus_limiter))
             .route("/api/v1/project/save", post(save_project))
             .route("/api/v1/project/load", post(load_project))
@@ -236,6 +237,20 @@ async fn set_bus_fader(
     )
 }
 
+async fn set_bus_mute(
+    State(state): State<ApiState>,
+    Path(bus): Path<u8>,
+    Json(body): Json<ToggleBody>,
+) -> Result<Json<Project>, ApiError> {
+    update(
+        &state,
+        Cmd::SetBusMute {
+            bus: one_based_index(bus, "bus")?,
+            on: body.on,
+        },
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LimiterBody {
@@ -323,7 +338,7 @@ fn apply_to_project(project: &mut Project, command: &Cmd) -> Result<(), ApiError
                 .inputs
                 .get_mut(usize::from(*input))
                 .ok_or_else(bad_input)?;
-            item.gain_db = db.clamp(-24.0, 12.0);
+            item.gain_db = db.clamp(-24.0, faderry_graph::MAX_INPUT_GAIN_DB);
         }
         Cmd::SetMute { input, on } => {
             let item = project
@@ -384,6 +399,13 @@ fn apply_to_project(project: &mut Project, command: &Cmd) -> Result<(), ApiError
                 .get_mut(usize::from(*bus))
                 .ok_or_else(bad_bus)?;
             item.fader_db = db.clamp(-24.0, 12.0);
+        }
+        Cmd::SetBusMute { bus, on } => {
+            let item = project
+                .buses
+                .get_mut(usize::from(*bus))
+                .ok_or_else(bad_bus)?;
+            item.mute = *on;
         }
         Cmd::SetBusLimiter { bus, on, ceiling } => {
             finite(*ceiling)?;

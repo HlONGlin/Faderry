@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import type { DeviceLists, Project } from './types'
 
+export const MIC_GAIN_MIN_DB = -24
+export const MIC_GAIN_MAX_DB = 30
+
 export type MicSelection = {
   inputDeviceId: string
   inputChannel: number
@@ -11,6 +14,17 @@ export type MicSelection = {
 
 export function isVirtualCableOutput(name: string): boolean {
   return /cable.*input|virtual.*cable|voicemeeter.*input/i.test(name)
+}
+
+/**
+ * Virtual cable playback endpoints, best match first. "CABLE Input" pairs with the
+ * "CABLE Output" microphone; extras such as "CABLE In 16ch" have no matching mic.
+ */
+export function sortVirtualCableOutputs<T extends { name: string }>(outputs: T[]): T[] {
+  const rank = (name: string) => /^cable input\b/i.test(name) ? 0 : /cable.*input/i.test(name) ? 1 : 2
+  return outputs
+    .filter(device => isVirtualCableOutput(device.name))
+    .sort((a, b) => rank(a.name) - rank(b.name))
 }
 
 export function isSingleMicMonitor(project: Project): boolean {
@@ -59,13 +73,12 @@ export function createMicMonitorProject(project: Project, devices: DeviceLists, 
       deviceId: output.id,
       channels: Array.from({ length: outputCount }, (_, channel) => selection.outputChannel + channel),
       delayMs: 0,
-      faderDb: Math.min(bus.faderDb, 0),
     } : index === 1 && virtualOutput ? {
       ...bus,
       deviceId: virtualOutput.id,
       channels: [0, 1],
       delayMs: 0,
-      faderDb: 0,
+      mute: false,
     } : bus),
     routes,
   }

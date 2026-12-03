@@ -1,0 +1,44 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Faderry
+
+An open-source Windows mixer for boosting a microphone, monitoring it in headphones, and sharing the processed signal with other apps. Built with Rust, Tauri 2, React, and TypeScript.
+
+[Download](https://github.com/HlONGlin/Faderry/releases/latest) · [简体中文](README.md) · [Build guide](docs/BUILDING.md) · [Report an issue](https://github.com/HlONGlin/Faderry/issues)
+
+## Features
+
+- Microphone workspace with −24 to +30 dB input gain and independent headphone mute.
+- Processed microphone sharing through externally installed VB-CABLE. Sharing sets the Windows default recording and communications device; disabling sharing or quitting normally restores the previous microphone.
+- Eight inputs, eight buses, an 8×8 route matrix, pan, mute, solo, phase, low-cut, 31-band EQ, bus delay, and limiting.
+- Driver-free system capture via WASAPI process loopback on Windows build 20348+. Original playback continues alongside the processed copy.
+- Default-project autosave approximately every two seconds, tray, mini mode, single-instance activation, login startup, and audio recovery attempts.
+- Local HTTP control at `127.0.0.1:8737`, the `fad` CLI, Chinese/English, and light/dark themes.
+
+## Get started
+
+Download the Windows x64 installer or portable ZIP from [Releases](https://github.com/HlONGlin/Faderry/releases). Extract the portable version and run `Faderry.exe`. Microsoft Edge WebView2 Runtime is required.
+
+Select a real microphone and headphones, choose channels, and apply to start monitoring. Raise gain gradually. To share audio, install VB-CABLE from its official source using the app instructions, enable sharing, and apply again. Apps pinned to a physical microphone need to select the default device or `CABLE Output`.
+
+Closing the window hides the app in the tray; choose `Quit` to exit. Autosave writes `%APPDATA%\Faderry\project.json`. Save As creates a separate `.fad` copy that autosave does not update.
+
+## Build
+
+On Windows, install current stable Rust (MSVC), Visual Studio C++ Build Tools and Windows SDK, Node.js 22.18+ or 24 LTS, and pnpm/Corepack.
+
+```powershell
+git clone https://github.com/HlONGlin/Faderry.git
+cd Faderry
+corepack pnpm install --frozen-lockfile
+corepack pnpm --dir apps/desktop tauri dev
+# Windows installer:
+corepack pnpm --dir apps/desktop tauri build --bundles nsis
+```
+
+See the [build guide](docs/BUILDING.md), [contribution guide](CONTRIBUTING.md), and [changelog](CHANGELOG.md). Current release: v0.1.0.
+
+## Limitations and license
+
+Live I/O targets Windows WASAPI shared mode. Other platforms provide Null/WAV operation for development and tests. All inputs share one capture device. VB-CABLE is third-party software with its own license and is not bundled. Independent PFL monitoring and scenes are unfinished. RMS metering is not standard LUFS. See [known limitations](PARKED.md).
+
+The application, desktop, frontend, engine, and audio I/O are [GPL-3.0-or-later](LICENSE). Reusable `dsp`, `graph`, `ipc`, and `control` crates are [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE). Dependencies retain their licenses.

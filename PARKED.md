@@ -1,48 +1,35 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Parked Issues
+# 已知限制
 
-### P-001 WASAPI runtime verification requires Windows
-- Impact: Windows device enumeration and live capture/playback were not
-  exercised in the Linux container.
-- Attempts: Parked immediately under the platform rule. The backend compiles
-  and the Null/File backends pass the deterministic checks.
-- Workaround: Use shared-mode WASAPI on Windows and Null/File for headless
-  verification.
-- Suggested follow-up: Run the device, channel, route, and stream smoke check
-  on the Windows host.
+适用于 v0.1.0。功能与验证结果见 [README](README.md) 和 [REPORT](REPORT.md)。
 
-### P-002 GUI and manual Tauri smoke require a display
-- Impact: The Linux container can compile the Tauri application and build the
-  web UI, but cannot open a desktop window for click verification.
-- Attempts: Linux release desktop build completed successfully; no display is
-  available for a manual GUI run.
-- Workaround: Run `corepack pnpm --dir apps/desktop tauri dev` on Windows.
-- Suggested follow-up: Check mixer, matrix, EQ, save/load, tray hide, mini mode,
-  and shortcut behavior on the Windows desktop.
+## 音频与平台
 
-### P-003 Windows MSI packaging requires Windows packaging tools
-- Impact: Linux produces the Tauri executable with `--no-bundle`; it cannot
-  produce the requested Windows MSI.
-- Attempts: Linux Tauri release build completed. No Windows WiX/MSI build was
-  attempted from the Linux container.
-- Workaround: Run `corepack pnpm --dir apps/desktop tauri build` on Windows with
-  WiX installed.
-- Suggested follow-up: Publish the Windows MSI after a Windows bundle build.
+- 实时后端为 Windows WASAPI 共享模式；其他平台主要提供 Null / WAV。
+- 8 路输入共用一个采集设备，不直接聚合多只 USB 麦克风。重复采集同一通道并送往相同总线会叠加声音。
+- 设备无法打开可能回退到 `Null (fallback)`，此时没有真实声音。后台尝试重连保存的设备；具体声卡、热插拔与休眠恢复仍需实机确认。
+- 系统采集要求 Windows build 20348+；原声继续播放，处理副本在同一设备播放可能出现延迟重叠。没有逐应用采集选择。
+- 状态栏采样率与缓冲字段不是端到端延迟测量，没有硬件缓冲调节入口。
 
-### P-004 PFL monitoring and scene switching are state/UI placeholders
-- Impact: PFL state is stored and exposed by the UI, but there is no separate
-  monitor bus; the scene shortcut reports that no scenes are available.
-- Attempts: The core P0 graph and command paths are complete; no separate
-  monitor/scene data model was added beyond the requested v0.9 scope.
-- Workaround: Use input solo and project save/load for the current workflow.
-- Suggested follow-up: Add a monitor bus and scene snapshots in the P1 work.
+## 虚拟麦克风与退出
 
-### P-005 Meter field is an RMS short-window approximation
-- Impact: The IPC field remains named `lufs_s` for schema compatibility, but the
-  current calculation is RMS over the meter interval and is not standards
-  compliant LUFS-S/LUFS-M metering.
-- Attempts: Kept the existing fixed meter frame and changed the UI label to RMS
-  so the product does not claim a measurement it does not implement.
-- Workaround: Treat the value as a relative short-window RMS indication.
-- Suggested follow-up: Implement K-weighting and gating before exposing a LUFS
-  label.
+- 没有内置虚拟音频驱动；共享依赖外部 VB-CABLE，其使用独立许可证，不在发布包中。
+- 共享调整 Windows 默认与默认通讯录音设备。固定选择物理麦克风的应用需手动改为默认设备或 `CABLE Output`。
+- 关闭共享或正常退出会尝试恢复原麦克风；强制结束、系统崩溃或拔掉原设备后可能需手动恢复 Windows 声音设置。
+- 开机启动记录当前 EXE 路径，移动便携版后应重新设置。
+
+## 未完成能力
+
+- PFL 只有状态，没有独立监听总线。
+- 场景模型与切换未实现，场景快捷键不切换配置。
+- `lufs_s` 为兼容名称，实际是短窗 RMS 近似值，不是标准 LUFS。
+- 没有录音 / 音频导出按钮、WAV 播放列表或内置虚拟声卡。
+
+## 工程与界面
+
+- 默认工程约每 2 秒保存到 `%APPDATA%\Faderry\project.json`，另存为的 `.fad` 副本需手动更新。
+- 指定路径保存会直接覆盖文件，路径由应用对话框手动输入。
+- 不存在或解析失败的工程可能回退到默认配置，载入后请核对通道、设备与路由。
+- WebView2、显示缩放与迷你模式的组合尚未全面验证，空白界面可从托盘退出重启，并附复现环境反馈。
+
+早期交付记录中的 Linux 构建条件属于历史资料，本次 Windows 发布状态以 `REPORT.md` 为准。

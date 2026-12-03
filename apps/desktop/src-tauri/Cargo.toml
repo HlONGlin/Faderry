@@ -22,6 +22,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2.9.1", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "=2.3.0"
+tauri-plugin-single-instance = "2"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
@@ -33,3 +34,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "faderry-desktop"
 path = "src/main.rs"
+
+[target."cfg(windows)".dependencies]
+windows-registry = "0.6"

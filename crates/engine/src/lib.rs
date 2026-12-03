@@ -479,6 +479,7 @@ struct Processor {
     input_eq: [EqFade; INPUTS],
     low_cut: [LowCutFade; INPUTS],
     bus_fader_db: [LinearRamp; BUSES],
+    bus_gate: [LinearRamp; BUSES],
     bus_eq: [[EqFade; 2]; BUSES],
     delay: [[DelayFade; 2]; BUSES],
     limiter: [[LimiterFade; 2]; BUSES],
@@ -532,6 +533,9 @@ impl Processor {
         });
         let bus_fader_db =
             std::array::from_fn(|index| LinearRamp::new(project.buses[index].fader_db));
+        let bus_gate = std::array::from_fn(|index| {
+            LinearRamp::new(if project.buses[index].mute { 0.0 } else { 1.0 })
+        });
         let bus_eq = std::array::from_fn(|bus| {
             std::array::from_fn(|_| EqFade::new(rate, &project.buses[bus].eq.bands))
         });
@@ -559,6 +563,7 @@ impl Processor {
             input_eq,
             low_cut,
             bus_fader_db,
+            bus_gate,
             bus_eq,
             delay,
             limiter,
@@ -596,13 +601,14 @@ impl Processor {
         }
         for bus_index in 0..BUSES {
             let fader_db = self.bus_fader_db[bus_index].next();
+            let gate = self.bus_gate[bus_index].next();
             for channel in 0..2 {
                 let mut value =
                     self.delay[bus_index][channel].process_sample(buses[bus_index][channel]);
                 value = self.bus_eq[bus_index][channel].process_sample(value);
                 let (limited, reduction) = self.limiter[bus_index][channel].process_sample(value);
                 bus_reduction[bus_index] = bus_reduction[bus_index].max(reduction);
-                value = limited * db_to_gain(fader_db);
+                value = limited * db_to_gain(fader_db) * gate;
                 buses[bus_index][channel] = value;
                 bus_levels[bus_index] = bus_levels[bus_index].max(value.abs());
             }
@@ -616,7 +622,7 @@ fn apply_command(processor: &mut Processor, command: Cmd, sample_rate: u32) {
         Cmd::SetGain { input, db } => {
             let index = usize::from(input);
             if let Some(item) = processor.project.inputs.get_mut(index) {
-                item.gain_db = db.clamp(-24.0, 12.0);
+                item.gain_db = db.clamp(-24.0, faderry_graph::MAX_INPUT_GAIN_DB);
                 processor.input_gain_db[index].set_target(item.gain_db, processor.ramp_samples);
             }
         }
@@ -739,6 +745,14 @@ fn apply_command(processor: &mut Processor, command: Cmd, sample_rate: u32) {
             if let Some(item) = processor.project.buses.get_mut(index) {
                 item.fader_db = db.clamp(-24.0, 12.0);
                 processor.bus_fader_db[index].set_target(item.fader_db, processor.ramp_samples);
+            }
+        }
+        Cmd::SetBusMute { bus, on } => {
+            let index = usize::from(bus);
+            if let Some(item) = processor.project.buses.get_mut(index) {
+                item.mute = on;
+                processor.bus_gate[index]
+                    .set_target(if on { 0.0 } else { 1.0 }, processor.ramp_samples);
             }
         }
         Cmd::SetBusLimiter { bus, on, ceiling } => {
@@ -1024,4 +1038,56 @@ fn complete_project(mut project: Project) -> Project {
         project.buses.push(defaults.buses[index].clone());
     }
     project
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routed_bus_level(processor: &mut Processor) -> f32 {
+        let mut samples = [0.0_f32; INPUTS];
+        let mut level = 0.0_f32;
+        for frame in 0..4_800 {
+            samples[0] = 0.5 * (std::f32::consts::TAU * 1_000.0 * frame as f32 / 48_000.0).sin();
+            let (_, _, buses, _) = processor.process_frame(&samples);
+            if frame >= 2_400 {
+                level = level.max(buses[0]);
+            }
+        }
+        level
+    }
+
+    #[test]
+    fn bus_mute_silences_output_and_restores_it() {
+        let mut project = complete_project(Project::default());
+        project.buses[0].limiter.on = false;
+        let mut processor = Processor::new(project.clone(), 48_000);
+        assert!(routed_bus_level(&mut processor) > 0.01);
+
+        apply_command(&mut processor, Cmd::SetBusMute { bus: 0, on: true }, 48_000);
+        assert!(processor.project.buses[0].mute);
+        assert!(routed_bus_level(&mut processor) < 1e-6);
+
+        apply_command(
+            &mut processor,
+            Cmd::SetBusMute { bus: 0, on: false },
+            48_000,
+        );
+        assert!(routed_bus_level(&mut processor) > 0.01);
+
+        project.buses[0].mute = true;
+        let mut muted_on_start = Processor::new(project, 48_000);
+        assert!(routed_bus_level(&mut muted_on_start) < 1e-6);
+    }
+
+    #[test]
+    fn projects_without_bus_mute_still_load() {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&Project::default().to_json().unwrap()).unwrap();
+        for bus in json["buses"].as_array_mut().unwrap() {
+            bus.as_object_mut().unwrap().remove("mute");
+        }
+        let project = Project::from_json(&json.to_string()).unwrap();
+        assert!(project.buses.iter().all(|bus| !bus.mute));
+    }
 }

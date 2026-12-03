@@ -1,6 +1,30 @@
-/target/
-/apps/desktop/node_modules/
-/apps/web-ui/node_modules/
-/apps/web-ui/dist/
-/apps/desktop/src-tauri/target/
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+target/
+dist/
+*.tsbuildinfo
+/apps/web-ui/vite.config.js
+/apps/web-ui/vite.config.d.ts
+/apps/desktop/src-tauri/gen/
+
+# Local deliveries, backups and release staging
+/release/
+/*.zip
+/交付包/*.exe
+/交付包/assets/
+/交付包/麦克风无声修复测试版/
+/交付包素材/
 /out.wav
+
+# Local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+__pycache__/

@@ -83,6 +83,12 @@
 .app-sharing-controls .simple-device { width: min(100%, 380px); margin: 0; }
 .app-sharing-controls .secondary-button { min-height: 40px; }
 .app-sharing-limit { margin-top: 12px; }
+.app-sharing-controls .primary-button { min-height: 40px; display: inline-flex; align-items: center; gap: 7px; }
+.app-sharing-install { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.app-sharing-install p { max-width: 760px; margin: 0; color: var(--text); font-size: 12px; line-height: 1.8; }
+.app-sharing-install .app-sharing-controls { margin-top: 12px; }
+.app-sharing-live { display: flex; align-items: flex-start; gap: 8px; color: var(--text); }
+.app-sharing-live svg { flex: 0 0 auto; margin-top: 4px; color: var(--signal); }
 .microphone-warning, .microphone-monitor .microphone-warning { color: var(--warn); font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
 .microphone-footnote { display: flex; align-items: flex-start; gap: 10px; max-width: 1260px; margin: 19px auto 0; padding: 0 2px; color: var(--muted); font-size: 11px; line-height: 1.8; }
 .microphone-footnote > svg { flex: 0 0 auto; margin-top: 2px; }

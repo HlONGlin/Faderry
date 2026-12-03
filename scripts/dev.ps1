@@ -1,3 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 $ErrorActionPreference = 'Stop'
-Write-Host 'Desktop development startup will be available after milestone B4.'
+Push-Location (Join-Path $PSScriptRoot '..')
+try {
+    & corepack pnpm --dir apps/desktop tauri dev
+    if ($LASTEXITCODE -ne 0) { throw "Desktop development failed ($LASTEXITCODE)." }
+} finally {
+    Pop-Location
+}

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useState } from 'react'
-import { ArrowRight, Check, Headphones, Mic, RefreshCw, RotateCcw, Save, Volume2, VolumeX } from 'lucide-react'
+import { ArrowRight, Check, Download, Headphones, Mic, RefreshCw, RotateCcw, Save, Volume2, VolumeX } from 'lucide-react'
 import type { DeviceLists, EngineStatus, MeterFrame, Project } from './types'
 import type { Locale } from './i18n'
 import type { MicrophoneSharingStatus, SystemAudioStatus } from './api'
-import { isMicSharedWithApps, isSingleMicMonitor, isVirtualCableOutput, type MicSelection } from './microphone'
+import { isMicSharedWithApps, isSingleMicMonitor, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, sortVirtualCableOutputs, type MicSelection } from './microphone'
 import './microphone.css'
 
 const copy = {
@@ -14,7 +14,7 @@ const copy = {
     microphone: '选择麦克风', gain: '调整麦克风音量', output: '戴耳机听效果',
     inputDevice: '麦克风设备', outputDevice: '监听耳机 / 输出设备', chooseInput: '请选择你的麦克风', chooseOutput: '请选择你的耳机',
     inputChannel: '麦克风通道', outputChannel: '输出通道', channel: '通道', default: '默认设备',
-    gainHelp: '向右拖动让麦克风信号更大。先试 +3 dB，再边说话边调整。',
+    gainHelp: '向右拖动让麦克风信号更大，最高 +30 dB。先试 +6 dB，再边说话边调整；电平条变红时请回调。',
     outputHelp: '只调耳机里的播放音量；它不会改变其他软件收到的麦克风音量。',
     inputHelp: '一只麦克风通常选通道 1。这里使用高级混音中的第 1 路输入。',
     inputLevel: '处理后电平', outputLevel: '监听输出电平', muted: '麦克风已静音', mute: '静音麦克风', unmute: '取消静音',
@@ -26,7 +26,8 @@ const copy = {
     note: '开始监听会只播放这个麦克风，并暂停其他通道的输出。已有混音可点“撤销”恢复。',
     headphones: '请使用耳机试听，避免扬声器声音再次进入麦克风。',
     external: '这里调整 Faderry 内的声音。要让微信、游戏等软件使用处理后的音频，还需配置外部虚拟音频设备。',
-    save: '保存配置', undo: '撤销', refresh: '刷新设备', saved: '保存为下次启动的默认配置',
+    save: '保存配置', undo: '撤销', refresh: '刷新设备', saved: '调整会自动保存，下次启动沿用；也可手动立即保存',
+    phonesMute: '静音耳机', phonesUnmute: '取消耳机静音', phonesMuted: '耳机已静音，其他软件仍能收到麦克风',
     limiter: '输出削波时请降低音量', pending: '设备选择尚未应用，点击右上方“应用设备并开始监听”连接。',
     keep: '已有混音仍在工作；进入此页不会自动改变连接。',
     details: '更多通道、EQ 和路由请使用顶部“高级混音”。',
@@ -38,7 +39,7 @@ const copy = {
     microphone: 'Choose your microphone', gain: 'Adjust microphone volume', output: 'Listen in headphones',
     inputDevice: 'Microphone device', outputDevice: 'Headphones / output device', chooseInput: 'Select your microphone', chooseOutput: 'Select your headphones',
     inputChannel: 'Microphone channel', outputChannel: 'Output channels', channel: 'Channel', default: 'Default',
-    gainHelp: 'Drag right to boost the microphone signal. Try +3 dB, then speak and adjust.',
+    gainHelp: 'Drag right to boost the microphone, up to +30 dB. Try +6 dB, then speak and adjust; back off if the meter turns red.',
     outputHelp: 'Changes playback volume here. It does not change the mic volume received by other apps.',
     inputHelp: 'A single microphone usually uses channel 1. This uses input 1 of the advanced mixer.',
     inputLevel: 'Processed level', outputLevel: 'Monitor output level', muted: 'Microphone muted', mute: 'Mute microphone', unmute: 'Unmute',
@@ -50,7 +51,8 @@ const copy = {
     note: 'Starting monitoring connects only this microphone to the headphones and disables other sends. Undo restores your previous mix.',
     headphones: 'Use headphones to prevent feedback from your speakers.',
     external: 'These controls affect audio inside Faderry. Other apps need an external virtual audio device to receive the processed signal.',
-    save: 'Save settings', undo: 'Undo', refresh: 'Refresh devices', saved: 'Save as the configuration loaded on next launch',
+    save: 'Save settings', undo: 'Undo', refresh: 'Refresh devices', saved: 'Changes are saved automatically and restored on next launch',
+    phonesMute: 'Mute headphones', phonesUnmute: 'Unmute headphones', phonesMuted: 'Headphones muted. Other apps still receive the microphone.',
     limiter: 'Lower the volume if the output clips', pending: 'Device changes are pending. Use Apply devices and start monitoring above.',
     keep: 'Your existing mix keeps running. Opening this view does not change connections.',
     details: 'Use Advanced mixer above for more channels, EQ and routing.',
@@ -60,21 +62,21 @@ const copy = {
 
 type Props = {
   project: Project; devices: DeviceLists; meters: MeterFrame; engine: EngineStatus | null; locale: Locale
-  onGain: (db: number) => void; onOutputGain: (db: number) => void; onMute: () => void
+  onGain: (db: number) => void; onOutputGain: (db: number) => void; onMute: () => void; onOutputMute: () => void
   onMonitor: (selection: MicSelection, enabled: boolean, shareWithApps: boolean) => Promise<void>
-  onOpenSoundSettings: () => Promise<void>; onOpenCablePage: () => Promise<void>
+  onOpenSoundSettings: () => Promise<void>; onOpenCablePage: () => Promise<void>; onInstallCable: () => Promise<void>
   systemAudio: SystemAudioStatus; onSystemAudio: (enabled: boolean) => Promise<void>
   microphoneSharing: MicrophoneSharingStatus
   onSave: () => void; onUndo: () => void; onRefresh: () => Promise<void>
 }
 
-export function MicrophoneWorkspace({ project, devices, meters, engine, locale, onGain, onOutputGain, onMute, onMonitor, onOpenSoundSettings, onOpenCablePage, systemAudio, onSystemAudio, microphoneSharing, onSave, onUndo, onRefresh }: Props) {
+export function MicrophoneWorkspace({ project, devices, meters, engine, locale, onGain, onOutputGain, onMute, onOutputMute, onMonitor, onOpenSoundSettings, onOpenCablePage, onInstallCable, systemAudio, onSystemAudio, microphoneSharing, onSave, onUndo, onRefresh }: Props) {
   const t = copy[locale]
   const input = project.inputs[0]
   const bus = project.buses[0]
   const inputs = devices.inputs.filter(device => device.id !== 'null-input' && device.id !== 'faderry:system-audio-loopback')
   const outputs = devices.outputs.filter(device => device.id !== 'null-output')
-  const virtualOutputs = outputs.filter(device => isVirtualCableOutput(device.name))
+  const virtualOutputs = sortVirtualCableOutputs(outputs)
   const [inputId, setInputId] = useState(input.deviceId)
   const [outputId, setOutputId] = useState(bus.deviceId)
   const [inputChannel, setInputChannel] = useState(input.channels[0] ?? 0)
@@ -83,10 +85,14 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
   const [virtualOutputId, setVirtualOutputId] = useState(() => virtualOutputs.find(device => device.id === project.buses[1]?.deviceId)?.id ?? virtualOutputs[0]?.id ?? '')
   const [busy, setBusy] = useState(false)
   const [systemBusy, setSystemBusy] = useState(false)
+  const [installState, setInstallState] = useState<'idle' | 'running' | 'launched'>('idle')
   const [failure, setFailure] = useState('')
   useEffect(() => { setInputId(input.deviceId); setInputChannel(input.channels[0] ?? 0) }, [input.deviceId, input.channels[0]])
   useEffect(() => { setOutputId(bus.deviceId); setOutputChannel(bus.channels[0] ?? 0) }, [bus.deviceId, bus.channels[0]])
-  useEffect(() => { setShareWithApps(isMicSharedWithApps(project)) }, [project.routes])
+  // Depend on the boolean, not project.routes: the project is re-polled every 750 ms and
+  // each poll yields a new routes array, which used to clear an unapplied checkbox.
+  const sharedNow = isMicSharedWithApps(project)
+  useEffect(() => { setShareWithApps(sharedNow) }, [sharedNow])
   useEffect(() => { if (!virtualOutputs.some(device => device.id === virtualOutputId)) setVirtualOutputId(virtualOutputs[0]?.id ?? '') }, [devices.outputs])
   const selectedInput = inputs.find(device => device.id === inputId)
   const selectedOutput = outputs.find(device => device.id === outputId)
@@ -101,6 +107,14 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
     && inputChannel >= 0 && inputChannel < selectedInput.channels
     && outputChannel >= 0 && outputChannel < Math.max(1, selectedOutput.channels - 1))
   const active = connected && live && !input.mute
+  const zh = locale === 'zh'
+  const installCable = async () => {
+    setInstallState('running')
+    setFailure('')
+    try { await onInstallCable(); setInstallState('launched') }
+    catch (reason) { setFailure(String(reason)); setInstallState('idle') }
+  }
+  const sharedSource = microphoneSharing.active ? inputs.find(device => device.id === input.deviceId)?.name : undefined
   const toggle = async () => {
     setBusy(true)
     setFailure('')
@@ -135,10 +149,10 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
       <section className="microphone-card gain-card">
         <div className="microphone-step"><span>2</span><Volume2 size={19} /><h2>{t.gain}</h2></div>
         <div className="microphone-gain"><output htmlFor="microphone-volume">{input.gainDb > 0 ? '+' : ''}{input.gainDb.toFixed(1)}<small>dB</small></output><span>{t.micGain}</span></div>
-        <input id="microphone-volume" aria-label={t.micGain} className="microphone-slider" type="range" min="-24" max="12" step="0.1" value={input.gainDb} disabled={busy} onChange={event => onGain(Number(event.target.value))} onDoubleClick={() => onGain(0)} />
-        <div className="microphone-slider-scale"><span>−24 dB</span><span>0</span><span>+12 dB</span></div>
+        <input id="microphone-volume" aria-label={t.micGain} className="microphone-slider" type="range" min={MIC_GAIN_MIN_DB} max={MIC_GAIN_MAX_DB} step="0.5" value={input.gainDb} disabled={busy} onChange={event => onGain(Number(event.target.value))} onDoubleClick={() => onGain(0)} />
+        <div className="microphone-slider-scale"><span>{MIC_GAIN_MIN_DB} dB</span><span>0</span><span>+{MIC_GAIN_MAX_DB} dB</span></div>
         <p className="microphone-help">{t.gainHelp}</p>
-        <div className="microphone-quick-actions"><button className="secondary-button" disabled={busy || input.gainDb >= 12} onClick={() => onGain(Math.min(12, input.gainDb + 3))}>+3 dB</button><button className="secondary-button" disabled={busy} onClick={() => onGain(0)}>{t.reset}</button></div>
+        <div className="microphone-quick-actions"><button className="secondary-button" disabled={busy || input.gainDb <= MIC_GAIN_MIN_DB} onClick={() => onGain(Math.max(MIC_GAIN_MIN_DB, input.gainDb - 3))}>−3 dB</button><button className="secondary-button" disabled={busy || input.gainDb >= MIC_GAIN_MAX_DB} onClick={() => onGain(Math.min(MIC_GAIN_MAX_DB, input.gainDb + 3))}>+3 dB</button><button className="secondary-button" disabled={busy} onClick={() => onGain(0)}>{t.reset}</button></div>
         <MicLevel label={t.inputLevel} value={meters.inputs[0]?.peakDb ?? -120} />
         <button className={'microphone-mute' + (input.mute ? ' muted' : '')} aria-pressed={input.mute} disabled={busy} onClick={onMute}>{input.mute ? <VolumeX size={17} /> : <Mic size={17} />}{input.mute ? t.unmute : t.mute}</button>
       </section>
@@ -153,6 +167,8 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
         <label className="headphone-volume" htmlFor="headphone-volume"><span>{t.monitorGain}</span><output>{bus.faderDb > 0 ? '+' : ''}{bus.faderDb.toFixed(1)} dB</output></label>
         <input id="headphone-volume" aria-label={t.monitorGain} className="microphone-slider" type="range" min="-24" max="12" step="0.1" value={bus.faderDb} disabled={busy} onChange={event => onOutputGain(Number(event.target.value))} />
         <MicLevel label={t.outputLevel} value={meters.buses[0]?.peakDb ?? -120} />
+        <button className={'microphone-mute' + (bus.mute ? ' muted' : '')} aria-pressed={bus.mute} disabled={busy} onClick={onOutputMute}>{bus.mute ? <VolumeX size={17} /> : <Headphones size={17} />}{bus.mute ? t.phonesUnmute : t.phonesMute}</button>
+        {bus.mute && <p className="microphone-help">{t.phonesMuted}</p>}
         <p className="microphone-help">{t.outputHelp}</p>
         {!outputs.length && <p className="microphone-warning">{t.noDevice}</p>}
       </section>
@@ -166,15 +182,23 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
     </section>
     {!systemAudio.active && <>
     <section className="app-sharing">
-      <div className="app-sharing-heading"><div><h2>{locale === 'zh' ? '让其他软件使用处理后的麦克风' : 'Send processed microphone audio to other apps'}</h2><p>{locale === 'zh' ? 'Faderry 会将处理后的声音同时送到耳机和 VB-CABLE，并自动把 CABLE Output 设为 Windows 默认录音设备。启用状态会记住，下次打开自动接管；停止共享或退出时恢复原麦克风。' : 'Faderry sends processed audio to your headphones and VB-CABLE, then sets CABLE Output as the Windows default microphone. Sharing starts automatically on the next launch and restores your previous microphone when stopped or closed.'}</p></div><label className="app-sharing-toggle"><input type="checkbox" checked={shareWithApps} onChange={event => setShareWithApps(event.target.checked)} disabled={busy || !virtualOutputs.length} /><span>{locale === 'zh' ? '共享处理后的麦克风到其他软件' : 'Share processed audio with other apps'}</span></label></div>
-      {shareWithApps && <div className="app-sharing-controls">
-        <label className="simple-device"><span>{locale === 'zh' ? '虚拟音频线输出' : 'Virtual audio cable output'}</span><select value={virtualOutputId} onChange={event => setVirtualOutputId(event.target.value)} disabled={busy || !virtualOutputs.length}><option value="" disabled>{locale === 'zh' ? '选择虚拟音频线' : 'Select a virtual cable'}</option>{virtualOutputs.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
-        <button className="secondary-button" onClick={() => void onOpenCablePage()} disabled={busy}><ArrowRight size={15} />{locale === 'zh' ? '安装 VB-CABLE' : 'Install VB-CABLE'}</button>
-        <button className="secondary-button" onClick={() => void onOpenSoundSettings()} disabled={busy}><ArrowRight size={15} />{locale === 'zh' ? '打开 Windows 声音设置' : 'Open Windows sound settings'}</button>
+      <div className="app-sharing-heading"><div><h2>{zh ? '让所有软件都用增强后的麦克风' : 'Use the boosted microphone in every app'}</h2><p>{zh ? '开启后，增强后的声音会送进虚拟麦克风“CABLE Output”，Faderry 会把它设为 Windows 的默认麦克风和默认通讯麦克风。微信、QQ、Discord、游戏、浏览器等使用“默认设备”的软件都会听到增强后的声音。之后在 Windows 声音设置里切换任何一个真实麦克风（或插上耳机麦），增强会自动跟随过去。关闭共享或退出时恢复原来的麦克风。' : 'When on, the boosted signal feeds the virtual microphone "CABLE Output", which Faderry sets as the Windows default and default communications microphone. Apps that use the default device hear the boosted voice. Switching to any physical microphone in Windows sound settings, or plugging in a headset, moves the boost with it. Turning sharing off or quitting restores your original microphone.'}</p></div><label className="app-sharing-toggle"><input type="checkbox" checked={shareWithApps} onChange={event => setShareWithApps(event.target.checked)} disabled={busy || !virtualOutputs.length} /><span>{zh ? '所有软件使用增强后的麦克风' : 'Use the boosted mic everywhere'}</span></label></div>
+      {!virtualOutputs.length && <div className="app-sharing-install">
+        <p>{installState === 'launched'
+          ? (zh ? '安装程序已启动：在弹出的窗口中点“Install Driver”，完成后点“刷新设备”。部分电脑需要重启后才会出现 CABLE 设备。' : 'The installer is open. Choose "Install Driver", then refresh devices. Some PCs need a restart before CABLE devices appear.')
+          : (zh ? '需要先安装免费的虚拟麦克风驱动 VB-CABLE（约 1 MB，来自 VB-Audio 官方）。安装时 Windows 会请求管理员权限。' : 'Install the free VB-CABLE virtual microphone driver from VB-Audio first. Windows will ask for administrator permission.')}</p>
+        <div className="app-sharing-controls">
+          <button className="primary-button" onClick={() => void installCable()} disabled={busy || installState === 'running'}><Download size={15} />{installState === 'running' ? (zh ? '正在下载…' : 'Downloading…') : (zh ? '一键安装 VB-CABLE' : 'Install VB-CABLE')}</button>
+          <button className="secondary-button" onClick={async () => { setBusy(true); try { await onRefresh() } finally { setBusy(false) } }} disabled={busy}><RefreshCw size={15} />{t.refresh}</button>
+          <button className="secondary-button" onClick={() => void onOpenCablePage()} disabled={busy}><ArrowRight size={15} />{zh ? '官网手动下载' : 'Download manually'}</button>
+        </div>
       </div>}
-      {!virtualOutputs.length && <button className="secondary-button" onClick={() => void onOpenCablePage()} disabled={busy}><ArrowRight size={15} />{locale === 'zh' ? '安装 VB-CABLE' : 'Install VB-CABLE'}</button>}
-      {shareWithApps && microphoneSharing.active && <p className="app-sharing-limit">{locale === 'zh' ? `已接管 Windows 默认录音设备：${microphoneSharing.defaultInputName ?? 'CABLE Output'}。下次启动 Faderry 时会自动接管。单独指定了其他麦克风的应用，仍需在应用设置中选择 CABLE Output。` : `Windows default microphone is routed through Faderry: ${microphoneSharing.defaultInputName ?? 'CABLE Output'}. Faderry will take over again on the next launch. Apps with a separately selected microphone must choose CABLE Output in their own settings.`}</p>}
-      {shareWithApps && !microphoneSharing.active && <p className="app-sharing-limit">{locale === 'zh' ? '勾选后点击上方“应用设备并开始监听”，Faderry 会自动切换 Windows 默认录音设备。使用默认麦克风的软件和网站会收到处理后的声音。' : 'After checking this option, select Apply devices and start monitoring above. Faderry will switch the Windows default microphone so apps and websites receive processed audio.'}</p>}
+      {shareWithApps && <div className="app-sharing-controls">
+        <label className="simple-device"><span>{zh ? '虚拟音频线输出' : 'Virtual audio cable output'}</span><select value={virtualOutputId} onChange={event => setVirtualOutputId(event.target.value)} disabled={busy || !virtualOutputs.length}><option value="" disabled>{zh ? '选择虚拟音频线' : 'Select a virtual cable'}</option>{virtualOutputs.map(device => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
+        <button className="secondary-button" onClick={() => void onOpenSoundSettings()} disabled={busy}><ArrowRight size={15} />{zh ? '打开 Windows 声音设置' : 'Open Windows sound settings'}</button>
+      </div>}
+      {shareWithApps && microphoneSharing.active && <p className="app-sharing-limit app-sharing-live"><Check size={15} />{zh ? `已生效：${sharedSource ?? '麦克风'} → 增强 → ${microphoneSharing.defaultInputName ?? 'CABLE Output'}（Windows 默认麦克风）。在软件里单独指定过某个真实麦克风的，请改为“默认设备”或“CABLE Output”。` : `Active: ${sharedSource ?? 'microphone'} → boost → ${microphoneSharing.defaultInputName ?? 'CABLE Output'} (Windows default microphone). Apps pinned to a specific physical mic should be switched to "Default" or "CABLE Output".`}</p>}
+      {shareWithApps && !microphoneSharing.active && <p className="app-sharing-limit">{zh ? '勾选后点击上方“应用设备并开始监听”即可生效。' : 'Select Apply devices and start monitoring above to turn it on.'}</p>}
     </section>
     <section className="microphone-monitor">
       <div className="microphone-monitor-heading"><div className={'microphone-state' + (active ? ' active' : '')}><i />{demo ? t.preview : connected ? input.mute ? t.paused : live ? t.ready : t.fallback : t.stopped}</div></div>

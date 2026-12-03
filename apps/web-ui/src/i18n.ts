@@ -15,6 +15,8 @@ export const copy = {
     processing: '处理链', error: '操作失败', dismiss: '关闭', saved: '工程已保存', loaded: '工程已加载',
     path: '工程文件路径', savePath: '保存路径', openPath: '打开路径', cancel: '取消', confirm: '确认',
     noScene: '当前工程没有可切换的场景', master: '主推子', compact: '紧凑视图',
+    autoStartOn: '已设置开机自启，登录后在托盘中静默运行', autoStartOff: '已关闭开机自启', autoSaved: '设置会自动保存',
+    busMute: '静音总线', busUnmute: '取消总线静音',
   },
   en: {
     workspace: 'Workspace', micHome: 'Microphone', advancedMixer: 'Advanced mixer',
@@ -31,6 +33,8 @@ export const copy = {
     processing: 'Signal chain', error: 'Action failed', dismiss: 'Dismiss', saved: 'Project saved', loaded: 'Project loaded',
     path: 'Project file path', savePath: 'Save path', openPath: 'Open path', cancel: 'Cancel', confirm: 'Confirm',
     noScene: 'There are no scenes in this project', master: 'Master fader', compact: 'Compact view',
+    autoStartOn: 'Faderry will start in the tray when you sign in', autoStartOff: 'Launch at login is off', autoSaved: 'Settings are saved automatically',
+    busMute: 'Mute bus', busUnmute: 'Unmute bus',
   },
 } as const
 

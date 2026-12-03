@@ -4,16 +4,16 @@ import { listen } from '@tauri-apps/api/event'
 import {
   Activity, AudioLines, Check, ChevronDown, CircleHelp, Command, FolderOpen, Headphones,
   Languages, LayoutGrid, Minus, Moon, MoreHorizontal, Plus, RotateCcw, Save, Settings2,
-  SlidersHorizontal, Sun, Volume2, X, Zap,
+  SlidersHorizontal, Sun, Volume2, VolumeX, X, Zap,
 } from 'lucide-react'
 import {
-  getAutoStart, getDevices, getEngineStatus, getMeters, getMicrophoneSharingStatus, getProject, getSystemAudioStatus, isTauri, loadProject, openSoundSettings, openVirtualCablePage,
+  getAutoStart, getDevices, getEngineStatus, getMeters, getMicrophoneSharingStatus, getProject, getSystemAudioStatus, installVirtualCable, isTauri, loadProject, openSoundSettings, openVirtualCablePage,
   loadProjectFrom, renameChannel, restoreProject, saveProject, saveProjectAs, setAutoStart,
   setBusChannel, setBusDevice, setInputChannel, setInputDevice, setMicrophoneSharing, setMiniMode, setSystemAudioRouting, setValue,
 } from './api'
 import type { MicrophoneSharingStatus, SystemAudioStatus } from './api'
 import { MicrophoneWorkspace } from './MicrophoneWorkspace'
-import { createMicMonitorProject, type MicSelection } from './microphone'
+import { createMicMonitorProject, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, type MicSelection } from './microphone'
 import { copy, type Locale } from './i18n'
 import type { Bus, DeviceLists, EngineStatus, Input, MeterFrame, Project } from './types'
 
@@ -30,9 +30,9 @@ export function App() {
   const [devices, setDevices] = useState<DeviceLists | null>(null)
   const [engine, setEngine] = useState<EngineStatus | null>(null)
   const [tab, setTab] = useState<View>('mixer')
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('mic')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => localStorage.getItem('faderry-workspace') === 'advanced' ? 'advanced' : 'mic')
   const [selected, setSelected] = useState<Selection>({ type: 'input', index: 0 })
-  const [locale, setLocale] = useState<Locale>('zh')
+  const [locale, setLocale] = useState<Locale>(() => localStorage.getItem('faderry-locale') === 'en' ? 'en' : 'zh')
   const [theme, setTheme] = useState<'dark' | 'light'>(() => localStorage.getItem('faderry-theme') === 'light' ? 'light' : 'dark')
   const [autoStart, setAutoStartState] = useState(false)
   const [systemAudio, setSystemAudio] = useState<SystemAudioStatus>({ available: false, active: false, autoStart: false, sourceName: null, outputName: null })
@@ -94,6 +94,9 @@ export function App() {
     localStorage.setItem('faderry-project-name', projectName)
   }, [projectName])
 
+  useEffect(() => { localStorage.setItem('faderry-locale', locale) }, [locale])
+  useEffect(() => { localStorage.setItem('faderry-workspace', workspaceMode) }, [workspaceMode])
+
   useEffect(() => {
     if (!isTauri) return
     let unlisten: (() => void) | undefined
@@ -139,6 +142,7 @@ export function App() {
     const next = { ...current, buses: current.buses.map((bus, i) => i === index ? { ...bus, ...patch } : bus) }
     let action: { command: string; args: Record<string, unknown> } | undefined
     if ('faderDb' in patch) action = { command: 'set_bus_fader', args: { bus: index, db: patch.faderDb } }
+    else if ('mute' in patch) action = { command: 'set_bus_mute', args: { bus: index, on: patch.mute } }
     else if ('delayMs' in patch) action = { command: 'set_bus_delay', args: { bus: index, ms: patch.delayMs } }
     else if ('limiter' in patch) action = { command: 'set_bus_limiter', args: { bus: index, on: patch.limiter?.on, ceiling: patch.limiter?.ceilingDbtp } }
     void commit(next, action)
@@ -355,7 +359,7 @@ export function App() {
         <div className="settings-anchor">
           <button className="icon-button" title={t.settings} onClick={() => setSettingsOpen(open => !open)}><Settings2 size={16} /></button>
           {settingsOpen && <div className="settings-menu">
-            <label><span>{t.autoStart}</span><input type="checkbox" checked={autoStart} onChange={async event => { try { await setAutoStart(event.target.checked); setAutoStartState(event.target.checked) } catch (reason) { setError(String(reason)) } }} /></label>
+            <label><span>{t.autoStart}</span><input type="checkbox" checked={autoStart} onChange={async event => { const on = event.target.checked; try { setAutoStartState(await setAutoStart(on)); setNotice(on ? t.autoStartOn : t.autoStartOff) } catch (reason) { setError(String(reason)); setAutoStartState(await getAutoStart().catch(() => !on)) } }} /></label>
             <button onClick={() => { setSettingsOpen(false); void setMiniMode(!mini) }}>{mini ? t.full : t.mini}</button>
           </div>}
         </div>
@@ -369,7 +373,8 @@ export function App() {
       project={project} devices={devices} meters={meters} engine={engine} locale={locale}
       onGain={gainDb => updateInput(0, { gainDb })} onOutputGain={faderDb => updateBus(0, { faderDb })}
       onMute={() => updateInput(0, { mute: !project.inputs[0].mute })}
-      onMonitor={setMicMonitoring} onOpenSoundSettings={openSoundSettings} onOpenCablePage={openVirtualCablePage}
+      onOutputMute={() => updateBus(0, { mute: !project.buses[0].mute })}
+      onMonitor={setMicMonitoring} onOpenSoundSettings={openSoundSettings} onOpenCablePage={openVirtualCablePage} onInstallCable={installVirtualCable}
       systemAudio={systemAudio} onSystemAudio={toggleSystemAudio} microphoneSharing={microphoneSharing}
       onSave={() => void doSave()} onUndo={() => void undo()} onRefresh={refreshDevices}
     /> : <div className="workbench">
@@ -446,7 +451,7 @@ function ChannelStrip({ input, meter, index, selected, onSelect, onChange, onRou
     <div className="eq-mini" aria-label="EQ preview"><span style={{ height: '22px' }} /><span style={{ height: '31px' }} /><span style={{ height: '17px' }} /><span style={{ height: '26px' }} /></div>
     <div className="pan-knob"><span>L</span><input aria-label="Pan" type="range" min="-1" max="1" step="0.01" value={input.pan} onClick={event => event.stopPropagation()} onChange={event => onChange({ pan: Number(event.target.value) })} /><span>R</span></div>
     <div className="meter-wrap"><div className="meter-label"><span>{meter.peakDb.toFixed(1)}</span><span>PEAK</span></div><div className="meter"><i style={{ height: `${level}%` }} /><b style={{ bottom: `${Math.min(98, level + 6)}%` }} /></div></div>
-    <input aria-label="Gain" className="fader" type="range" min="-24" max="12" step="0.1" value={input.gainDb} onClick={event => event.stopPropagation()} onDoubleClick={() => onChange({ gainDb: 0 })} onWheel={event => { event.preventDefault(); onChange({ gainDb: clamp(input.gainDb + (event.deltaY < 0 ? 1 : -1), -24, 12) }) }} onChange={event => onChange({ gainDb: Number(event.target.value) })} />
+    <input aria-label="Gain" className="fader" type="range" min={MIC_GAIN_MIN_DB} max={MIC_GAIN_MAX_DB} step="0.1" value={input.gainDb} onClick={event => event.stopPropagation()} onDoubleClick={() => onChange({ gainDb: 0 })} onWheel={event => { event.preventDefault(); onChange({ gainDb: clamp(input.gainDb + (event.deltaY < 0 ? 1 : -1), MIC_GAIN_MIN_DB, MIC_GAIN_MAX_DB) }) }} onChange={event => onChange({ gainDb: Number(event.target.value) })} />
     <div className="gain-readout">{input.gainDb.toFixed(1)} <span>dB</span></div>
     <div className="strip-actions"><button className={input.mute ? 'active danger' : ''} title="Mute" onClick={() => onChange({ mute: !input.mute })}>M</button><button className={input.solo ? 'active' : ''} title="Solo" onClick={() => onChange({ solo: !input.solo })}>S</button><button className={input.pfl ? 'active' : ''} title="PFL" onClick={() => onChange({ pfl: !input.pfl })}>PFL</button></div>
     <div className="route-dots" title="Route to bus">{Array.from({ length: 8 }, (_, bus) => <button key={bus} className={input.routes.includes(bus) ? 'on' : ''} title={`Bus ${bus + 1}`} onClick={event => { event.stopPropagation(); onRoute(bus) }}>{bus + 1}</button>)}</div>
@@ -458,8 +463,8 @@ function BusStrip({ bus, meter, index, selected, onSelect, onChange, onRename }:
   onChange: (patch: Partial<Bus>) => void; onRename: (name: string) => void
 }) {
   const level = meterHeight(meter.peakDb)
-  return <article className={`channel-strip bus-strip ${selected ? 'selected' : ''}`} onClick={onSelect}>
-    <div className="strip-top"><span className="strip-number bus">{index === 0 ? 'M' : String(index + 1).padStart(2, '0')}</span><strong title="Double-click to rename" onDoubleClick={event => { event.stopPropagation(); onRename(bus.name) }}>{bus.name}</strong></div>
+  return <article className={`channel-strip bus-strip ${selected ? 'selected' : ''} ${bus.mute ? 'muted' : ''}`} onClick={onSelect}>
+    <div className="strip-top"><span className="strip-number bus">{index === 0 ? 'M' : String(index + 1).padStart(2, '0')}</span><strong title="Double-click to rename" onDoubleClick={event => { event.stopPropagation(); onRename(bus.name) }}>{bus.name}</strong><button className={`mini-button ${bus.mute ? 'danger' : ''}`} title={bus.mute ? 'Unmute bus' : 'Mute bus'} aria-pressed={bus.mute} onClick={event => { event.stopPropagation(); onChange({ mute: !bus.mute }) }}>{bus.mute ? <VolumeX size={12} /> : <Volume2 size={12} />}</button></div>
     <small className="device-name">{bus.channels.map(channel => channel + 1).join('/') || '1/2'} · {deviceKind(bus.deviceId, 'output')}</small>
     <div className="bus-chip"><Volume2 size={13} />{index === 0 ? 'PROGRAM' : `BUS ${index + 1}`}</div>
     <div className="meter-wrap"><div className="meter-label"><span>{meter.peakDb.toFixed(1)}</span><span>PEAK</span></div><div className="meter"><i className="bus-level" style={{ height: `${level}%` }} /><b style={{ bottom: `${Math.min(98, level + 6)}%` }} /></div></div>
@@ -479,7 +484,7 @@ function InputInspector({ input, index, devices, project, meters, onChange, onDe
     <div className="inspector-title"><span className="channel-badge">{String(index + 1).padStart(2, '0')}</span><div><strong>{input.name}</strong><small>{labels.inputSettings}</small></div></div>
     <div className="inspector-group"><label>{labels.device}<output>{devices.backend}</output></label><select value={device?.id ?? ''} onChange={event => onDevice(event.target.value)}>{devices.inputs.map(item => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · Default' : ''}</option>)}</select></div>
     <div className="inspector-group"><label>{labels.channel}<output>{input.channels[0] ?? 0}</output></label><select value={input.channels[0] ?? 0} onChange={event => onChannel(index, Number(event.target.value))}>{Array.from({ length: device?.channels ?? 1 }, (_, channel) => <option key={channel} value={channel}>{channel + 1}</option>)}</select></div>
-    <RangeControl label={labels.gain} value={input.gainDb} min={-24} max={12} step={0.1} unit="dB" onChange={gainDb => onChange(index, { gainDb })} onReset={() => onChange(index, { gainDb: 0 })} />
+    <RangeControl label={labels.gain} value={input.gainDb} min={MIC_GAIN_MIN_DB} max={MIC_GAIN_MAX_DB} step={0.1} unit="dB" onChange={gainDb => onChange(index, { gainDb })} onReset={() => onChange(index, { gainDb: 0 })} />
     <RangeControl label={labels.pan} value={input.pan} min={-1} max={1} step={0.01} format={value => value === 0 ? 'C' : value.toFixed(2)} onChange={pan => onChange(index, { pan })} />
     <RangeControl label={labels.lowCut} value={input.lowCut.hz} min={40} max={300} step={1} unit="Hz" onChange={hz => onChange(index, { lowCut: { ...input.lowCut, hz } })} />
     <div className="switch-row"><span>{labels.lowCut} slope</span><div className="segmented"><button className={input.lowCut.slope === 12 ? 'active' : ''} onClick={() => onChange(index, { lowCut: { ...input.lowCut, slope: 12 } })}>12</button><button className={input.lowCut.slope === 24 ? 'active' : ''} onClick={() => onChange(index, { lowCut: { ...input.lowCut, slope: 24 } })}>24</button></div></div>
@@ -504,6 +509,7 @@ function BusInspector({ bus, index, devices, meter, onChange, onDevice, onChanne
     <div className="inspector-group"><label>{labels.device}<output>{devices.backend}</output></label><select value={devices.outputs.some(item => item.id === bus.deviceId) ? bus.deviceId : devices.outputs[0]?.id ?? ''} onChange={event => onDevice(index, event.target.value)}>{devices.outputs.map(item => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? ' · Default' : ''}</option>)}</select></div>
     <div className="inspector-group"><label>{labels.channel}<output>{(bus.channels[0] ?? 0) + 1}/{(bus.channels[1] ?? bus.channels[0] ?? 0) + 1}</output></label><select value={bus.channels[0] ?? 0} onChange={event => onChannel(index, Number(event.target.value))}>{Array.from({ length: Math.max(1, output?.channels ?? 1) }, (_, channel) => <option key={channel} value={channel}>{channel + 1}{output && output.channels > 1 ? ` / ${Math.min(channel + 2, output.channels)}` : ''}</option>)}</select></div>
     <RangeControl label={labels.gain} value={bus.faderDb} min={-24} max={12} step={0.1} unit="dB" onChange={faderDb => onChange(index, { faderDb })} onReset={() => onChange(index, { faderDb: 0 })} />
+    <Toggle label={labels.mute} value={bus.mute} danger onChange={mute => onChange(index, { mute })} />
     <RangeControl label={labels.delay} value={bus.delayMs} min={0} max={2000} step={1} unit="ms" onChange={delayMs => onChange(index, { delayMs })} />
     <Toggle label={labels.limiter} value={bus.limiter.on} onChange={on => onChange(index, { limiter: { ...bus.limiter, on } })} />
     <RangeControl label={labels.ceiling} value={bus.limiter.ceilingDbtp} min={-12} max={0} step={0.1} unit="dBTP" onChange={ceilingDbtp => onChange(index, { limiter: { ...bus.limiter, ceilingDbtp } })} />

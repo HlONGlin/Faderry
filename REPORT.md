@@ -1,72 +1,41 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Faderry Delivery Report
+# v0.1.0 发布验证
 
-## Build and start
+验证日期：2026-12-04。下列结果来自当前 Windows 主机，替代早期仅 Linux 容器构建的交付记录。
 
-- Root release build: passed in `orca-linux` with `cargo build --release`.
-- Web UI build: passed with `tsc -b && vite build`.
-- Tauri Linux release build: passed with `tauri build --no-bundle`; the binary
-  was written to `/root/faderry-tauri-target/release/faderry-desktop` inside the
-  container.
-- Windows MSI: not produced in Linux; see P-003 in `PARKED.md`.
+## 环境
 
-The final Rust build ended with:
+- Windows x64 / MSVC。
+- Rust / Cargo 1.99.1。
+- Node.js 24.14.1，Corepack pnpm 12.21.0。
+- Tauri CLI 2.9.1。
 
-```text
-Compiling faderry-engine v0.1.0 (/workspace/crates/engine)
-Finished `release` profile [optimized] target(s) in 3.17s
-```
+## 自动检查
 
-The final Tauri build ended with:
+| 检查 | 结果 |
+| --- | --- |
+| 根 workspace 与桌面 crate 的 `cargo fmt --check` | 通过 |
+| `cargo test --workspace --locked` | 3 项通过 |
+| 桌面 crate `cargo test --locked` | 10 项通过 |
+| 前端 Node 测试 | 11 项通过 |
+| TypeScript / Vite 生产构建 | 通过 |
+| DSP 自测 | 通过：31 段 EQ，峰值 1.995，平坦 EQ 差值 0，延时峰值 480 |
+| Null 自测 | 通过：约 2 秒、48 kHz、96000 帧 |
+| WAV 图渲染自测 | 通过：48 kHz、立体声、96000 帧，输入峰值 0.501、输出峰值 0.578 |
+| 根 workspace release 构建 | 通过，生成引擎与 `fad.exe` |
+| Windows Tauri release / NSIS 构建 | 通过，生成桌面 EXE 与 x64 安装包 |
+| 离线教程生成 | 通过，12 个章节 |
 
-```text
-Finished `release` profile [optimized] target(s) in 1m 06s
-Built application at: /root/faderry-tauri-target/release/faderry-desktop
-```
+常规检查可用 `powershell -ExecutionPolicy Bypass -File scripts/smoke.ps1` 复现，独立命令见 [构建指南](docs/BUILDING.md)。
 
-## P0 feature status
+## 打包说明
 
-1. Device I/O: implemented. Windows WASAPI shared mode is present; Null and
-   WAV backends provide Linux/headless operation. Runtime WASAPI verification is
-   P-001.
-2. Inputs 1-8: implemented, including gain, pan, mute, solo, PFL state, phase,
-   low-cut, 31-band EQ, and route state.
-3. Buses 1-8: implemented, including output device/channel selection, EQ,
-   delay, limiter, and fader. Unselected buses do not create physical output
-   streams.
-4. Metering: peak, hold, CPU, and XRUN fields are implemented. The short-window
-   meter is RMS approximation and is labelled accordingly; see P-005.
-5. Routing matrix: implemented as an 8x8 UI and engine route table.
-6. Project files: implemented with schema-1 JSON, save, save-as, load, startup
-   load, undo, and project replacement outside the audio thread.
-7. Tray and modes: implemented with tray hide/show, mini mode, and auto-start
-   settings. GUI verification is P-002.
-8. Control: implemented on `127.0.0.1:8737` with state, meters, mute, fader,
-   route, bus delay/fader, and project save/load endpoints. The `fad` CLI covers
-   the same common commands.
-9. UI: implemented with dark/light themes, mixer, matrix, EQ, inspector, route
-   controls, keyboard command palette, undo, and bilingual labels. Manual GUI
-   verification is P-002.
+首次打包的 NSIS 下载遇到 HTTP 协议错误。通过官方地址下载并核对 Tauri 预期 SHA-1 后填充本机工具缓存，重新打包成功；未改变项目依赖。
 
-## Verification commands
+构建出现静态 VC runtime 旧配置弃用提示，以及 Tauri 无法写入 bundle type 的警告。当前未配置自动更新插件，NSIS 安装包仍成功生成；自动更新能力不属于本次验证范围。
 
-```text
-orca-linux bash -lc "cargo fmt --all -- --check"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-target cargo build --release"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-target cargo run --release -p faderry-engine -- --list-devices"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-target cargo run --release -p faderry-engine -- --selftest-dsp"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-target cargo run --release -p faderry-engine -- --selftest-null"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-target cargo run --release -p faderry-engine -- --selftest-graph --in '交付包/assets/test.wav' --out /tmp/faderry-out.wav"
-orca-linux bash -lc "corepack pnpm --config.minimum-release-age=0 --config.verify-deps-before-run=false --dir apps/web-ui build"
-orca-linux bash -lc "CARGO_TARGET_DIR=/root/faderry-tauri-target corepack pnpm --config.minimum-release-age=0 --config.verify-deps-before-run=false --dir apps/desktop tauri build --no-bundle"
-```
+## 验证边界
 
-Observed self-check values: DSP peak `1.995`, flat EQ delta `0`, delay peak
-`480`; Null runtime about `2.003 s`; graph output `48000 Hz`, stereo,
-`96000` frames, input peak `0.501`, output peak `0.578`.
+本次未进行真实麦克风 / 耳机听音、所有声卡组合、管理员驱动安装、登录自启、休眠恢复及安装向导的人工验收。前端测试覆盖模拟状态和参数逻辑；Rust 测试覆盖总线静音、工程兼容、共享路由、端点选择及启动路径等逻辑。自动检查不等同于硬件验收。
 
-## Parked items and next work
-
-Open items are P-001 through P-005 in `PARKED.md`. The next three useful steps
-are a Windows WASAPI and GUI smoke run, a Windows MSI bundle build, and a P1
-monitor-bus/scene implementation followed by compliant LUFS metering.
+发布附件来自当前源码的 Windows 构建，提供 SHA-256 校验信息，源码与版本 tag 对应。当前功能限制见 [PARKED.md](PARKED.md)。

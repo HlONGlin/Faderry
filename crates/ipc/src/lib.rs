@@ -29,6 +29,7 @@ pub enum Cmd {
     SetRoute { input: u8, bus: u8, on: bool },
     SetBusDelay { bus: u8, ms: f32 },
     SetBusFader { bus: u8, db: f32 },
+    SetBusMute { bus: u8, on: bool },
     SetBusLimiter { bus: u8, on: bool, ceiling: f32 },
     ApplyProject(Box<Project>),
 }

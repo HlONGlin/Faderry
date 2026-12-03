@@ -20,7 +20,7 @@
         "minWidth": 1080,
         "minHeight": 680,
         "resizable": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
@@ -31,6 +31,8 @@
     "active": true,
     "targets": "all",
     "category": "Utility",
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../../../LICENSE",
     "shortDescription": "Windows audio mixer and routing application",
     "longDescription": "Faderry is an open-source audio mixer and routing application.",
     "windows": {

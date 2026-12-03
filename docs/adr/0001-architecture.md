@@ -3,7 +3,8 @@
 
 Status: accepted
 
-The audio engine runs as a headless Rust process, separate from the Tauri UI.
-This keeps UI work outside the real-time processing path and allows the graph
-to run with null or file backends. Commands use bounded queues and meters use
-a fixed-layout shared-memory frame. Live device support is Windows-first.
+The audio engine is a Rust library independent of the UI. Tauri hosts it in
+its own process; a separate headless executable supports development and
+self-checks. UI work stays outside the real-time audio loop, and the graph
+can run with Null or WAV backends. Shared control and meter types live in the
+IPC crate. Live device support is Windows-first.

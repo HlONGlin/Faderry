@@ -1,21 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Decisions
+# 技术决策
 
-- Product and command names are `Faderry` and `fad`; the Chinese UI name is
-  `推子坊`.
-- The engine uses Rust 2024, Tauri 2 hosts a React/TypeScript UI, and audio is
-  processed as interleaved `f32` blocks.
-- Default engine settings are 48 kHz and 128 frames per block.
-- The Windows device backend uses WASAPI shared mode. Linux is a build and
-  headless verification host only; it does not receive a live audio backend.
-- Linux builds and smoke checks run in the user's `orca-linux` container.
-- The local Orca Linux image initially lacked Rust and pnpm. Rust stable
-  1.100.0 and pnpm 10.18.1 were installed in its persistent `/root` volume.
-- The host environment report supplied with the project records Windows 10 Pro
-  19045, Rust 1.99.1, Node 24.14.1, pnpm 10.18.1, and available WASAPI
-  endpoints (checked 2026-11-16).
-- Tauri build hooks use `corepack pnpm` so the same commands work in the Linux
-  container and on a Node installation that does not expose a global pnpm shim.
-- The fixed meter schema keeps the `lufs_s` field for compatibility, while the
-  UI calls the current RMS short-window approximation RMS until K-weighting and
-  gating are implemented.
+- 产品名 `Faderry`，中文名“推子坊”，控制命令 `fad`。
+- Rust 2024 核心，Tauri 2 托管 React / TypeScript；桌面进程内嵌引擎，无界面程序另供自测。
+- Windows 实时音频采用 WASAPI 共享模式，Null / WAV 用于无设备检查。
+- 默认工程字段为 48 kHz、128 帧；实时采样率由采集设备默认格式决定，不作为延迟承诺。
+- 8 路输入共享一个采集设备，各总线可选输出设备。输入增益上限 +30 dB，总线推子上限 +12 dB。
+- 系统采集使用进程回环，不切换默认播放设备；跨应用麦克风共享依赖外部 VB-CABLE。
+- 默认工程定时保存，系统采集临时工程单独维护；“另存为”不改变自动保存目标。
+- 根 workspace 与桌面 crate 分别保留锁文件，构建不依赖特定容器或 Orca。
+- `lufs_s` 保留用于兼容，UI 标为 RMS，待实现标准计量后再考虑 LUFS 标签。
+- 整体 GPL-3.0-or-later，指定公共 crate 为 MIT OR Apache-2.0，依赖保留自身许可。

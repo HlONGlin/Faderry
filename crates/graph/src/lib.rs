@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PROJECT_SCHEMA: u32 = 1;
 pub const EQ_BANDS: usize = 31;
+/// Upper bound for input gain; high enough to lift quiet microphones.
+pub const MAX_INPUT_GAIN_DB: f32 = 30.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +89,8 @@ pub struct Bus {
     pub channels: Vec<u16>,
     pub delay_ms: f32,
     pub fader_db: f32,
+    #[serde(default)]
+    pub mute: bool,
     pub eq: Eq31,
     pub limiter: Limiter,
 }
@@ -146,6 +150,7 @@ impl Default for Project {
                 channels: vec![0, 1],
                 delay_ms: 0.0,
                 fader_db: 0.0,
+                mute: false,
                 eq: Eq31::default(),
                 limiter: Limiter::default(),
             })

@@ -105,8 +105,9 @@ export async function loadProjectFrom(path: string): Promise<Project> {
   return isTauri ? invoke<Project>('load_project_from', { path }) : demoProject()
 }
 
-export async function setAutoStart(on: boolean): Promise<void> {
-  if (isTauri) await invoke('set_auto_start', { on })
+/** Returns the startup state actually registered with the OS after the change. */
+export async function setAutoStart(on: boolean): Promise<boolean> {
+  return isTauri ? invoke<boolean>('set_auto_start', { on }) : on
 }
 
 export async function setMiniMode(on: boolean): Promise<void> {
@@ -121,6 +122,11 @@ export async function openVirtualCablePage(): Promise<void> {
   if (isTauri) await invoke('open_virtual_cable_page')
 }
 
+/** Downloads the official VB-CABLE pack and starts its installer (UAC prompt follows). */
+export async function installVirtualCable(): Promise<void> {
+  if (isTauri) await invoke('install_virtual_cable')
+}
+
 export function demoProject(): Project {
   const eq = () => ({ bands: Array.from({ length: 31 }, () => 0) })
   return {
@@ -132,7 +138,7 @@ export function demoProject(): Project {
     })),
     buses: Array.from({ length: 8 }, (_, i) => ({
       id: `bus${i + 1}`, name: i === 0 ? 'Program' : `Bus ${i + 1}`, deviceId: 'demo-output', channels: [0, 1],
-      delayMs: 0, faderDb: 0, eq: eq(), limiter: { on: true, ceilingDbtp: -1 },
+      delayMs: 0, faderDb: 0, mute: false, eq: eq(), limiter: { on: true, ceilingDbtp: -1 },
     })),
     routes: Array.from({ length: 8 }, (_, i) => ({ input: i, bus: 0, on: true })), control: { httpPort: 8737 },
   }
