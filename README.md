@@ -88,7 +88,7 @@ corepack pnpm --dir apps/desktop tauri build --bundles nsis
 | [贡献指南](CONTRIBUTING.md) | 问题反馈与提交要求 |
 | [验证记录](REPORT.md) | 本次发布的检查结果与范围 |
 
-根目录和 `交付包/` 中的早期策划、施工提示词与环境记录保留为历史资料；当前使用与构建方式以本 README 和 `docs/` 为准。
+源码位于 `apps/` 和 `crates/`，开发脚本位于 `scripts/`，自测素材位于 `tests/fixtures/`。构建缓存与本地安装包不纳入源码仓库；正式下载见 [Releases](https://github.com/HlONGlin/Faderry/releases)。
 
 ## 许可证
 

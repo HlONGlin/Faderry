@@ -11,9 +11,7 @@ dist/
 # Local deliveries, backups and release staging
 /release/
 /*.zip
-/交付包/*.exe
-/交付包/assets/
-/交付包/麦克风无声修复测试版/
+/交付包/
 /交付包素材/
 /out.wav
 
