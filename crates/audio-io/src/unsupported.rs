@@ -25,6 +25,7 @@ impl AudioBackend for UnsupportedBackend {
         _sr: u32,
         _block: usize,
         _chans: &[u16],
+        _notifier: std::sync::Arc<crate::CaptureNotifier>,
         _sink: rtrb::Producer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         bail!("live capture is implemented for Windows WASAPI only")
@@ -36,6 +37,7 @@ impl AudioBackend for UnsupportedBackend {
         _sr: u32,
         _block: usize,
         _chans: &[u16],
+        _notifier: std::sync::Arc<crate::CaptureNotifier>,
         _src: rtrb::Consumer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         bail!("live playback is implemented for Windows WASAPI only")

@@ -2,6 +2,7 @@
 //! Audio device backends for Faderry.
 
 mod file;
+mod live;
 mod null;
 #[cfg(not(windows))]
 mod unsupported;
@@ -9,6 +10,7 @@ mod unsupported;
 mod wasapi;
 
 pub use file::{FileBackend, WavBuffer};
+pub use live::{CaptureNotifier, discard_stale_frames};
 pub use null::NullBackend;
 #[cfg(not(windows))]
 pub use unsupported::UnsupportedBackend as PlatformBackend;
@@ -37,6 +39,7 @@ pub trait AudioBackend: Send + Sync {
         sr: u32,
         block: usize,
         chans: &[u16],
+        notifier: std::sync::Arc<CaptureNotifier>,
         sink: rtrb::Producer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>>;
     fn open_playback(
@@ -45,6 +48,7 @@ pub trait AudioBackend: Send + Sync {
         sr: u32,
         block: usize,
         chans: &[u16],
+        notifier: std::sync::Arc<CaptureNotifier>,
         src: rtrb::Consumer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>>;
 }

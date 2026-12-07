@@ -71,7 +71,14 @@ fn print_device_group(label: &str, devices: &[faderry_audio_io::DeviceInfo]) {
 
 fn selftest_null() -> anyhow::Result<()> {
     let (producer, mut consumer) = rtrb::RingBuffer::new(8192);
-    let mut stream = NullBackend.open_capture("null-input", 48_000, 128, &[0, 1], producer)?;
+    let mut stream = NullBackend.open_capture(
+        "null-input",
+        48_000,
+        128,
+        &[0, 1],
+        std::sync::Arc::new(faderry_audio_io::CaptureNotifier::default()),
+        producer,
+    )?;
     let duration = Duration::from_secs(2);
     let started = Instant::now();
     let mut samples = 0_u64;

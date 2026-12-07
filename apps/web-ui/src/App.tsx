@@ -13,7 +13,7 @@ import {
 } from './api'
 import type { MicrophoneSharingStatus, SystemAudioStatus } from './api'
 import { MicrophoneWorkspace } from './MicrophoneWorkspace'
-import { createMicMonitorProject, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, type MicSelection } from './microphone'
+import { createMicMonitorProject, createMicSharingProject, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, type MicSelection } from './microphone'
 import { copy, type Locale } from './i18n'
 import type { Bus, DeviceLists, EngineStatus, Input, MeterFrame, Project } from './types'
 
@@ -26,8 +26,12 @@ const bandLabels = ['20', '25', '31', '40', '50', '63', '80', '100', '125', '160
 
 export function App() {
   const [project, setProject] = useState<Project | null>(null)
-  const [meters, setMeters] = useState<MeterFrame | null>(null)
-  const [devices, setDevices] = useState<DeviceLists | null>(null)
+  const [meters, setMeters] = useState<MeterFrame>(() => ({
+    seq: 0, inputs: Array.from({ length: 8 }, () => ({ peakDb: -120, holdDb: -120 })),
+    buses: Array.from({ length: 8 }, () => ({ peakDb: -120, holdDb: -120, lufsS: -120, grDb: 0 })),
+    xruns: 0, cpuPct: 0,
+  }))
+  const [devices, setDevices] = useState<DeviceLists>({ inputs: [], outputs: [], backend: 'Starting' })
   const [engine, setEngine] = useState<EngineStatus | null>(null)
   const [tab, setTab] = useState<View>('mixer')
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => localStorage.getItem('faderry-workspace') === 'advanced' ? 'advanced' : 'mic')
@@ -47,7 +51,9 @@ export function App() {
   const [notice, setNotice] = useState('')
   const [projectName, setProjectName] = useState(() => localStorage.getItem('faderry-project-name') ?? 'Live Mix.fad')
   const projectRef = useRef<Project | null>(null)
-  const history = useRef<Project[]>([])
+  const audioChange = useRef(0)
+  const audioChanging = useRef(false)
+  const history = useRef<{ project: Project; sharing: boolean }[]>([])
   const t = copy[locale]
 
   const acceptProject = useCallback((next: Project) => {
@@ -59,29 +65,58 @@ export function App() {
   }, [])
 
   const refresh = useCallback(async () => {
-    const [nextProject, nextMeters, nextDevices, nextEngine, nextAutoStart, nextSystemAudio, nextMicrophoneSharing] = await Promise.all([
-      getProject(), getMeters(), getDevices(), getEngineStatus(), getAutoStart(), getSystemAudioStatus(), getMicrophoneSharingStatus(),
+    // Each result paints as soon as it arrives; slow drivers must not hold the page.
+    const results = await Promise.allSettled([
+      getProject().then(acceptProject, reason => { setError(String(reason)); throw reason }),
+      getMeters().then(setMeters), getDevices().then(setDevices),
+      getEngineStatus().then(setEngine), getAutoStart().then(setAutoStartState),
+      getSystemAudioStatus().then(setSystemAudio), getMicrophoneSharingStatus().then(setMicrophoneSharingState),
     ])
-    acceptProject(nextProject)
-    setMeters(nextMeters)
-    setDevices(nextDevices)
-    setEngine(nextEngine)
-    setAutoStartState(nextAutoStart)
-    setSystemAudio(nextSystemAudio)
-    setMicrophoneSharingState(nextMicrophoneSharing)
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
   }, [acceptProject])
 
   useEffect(() => {
     void refresh().catch(reason => setError(String(reason)))
-    const meterTimer = window.setInterval(() => void getMeters().then(setMeters).catch(() => undefined), 1000 / 30)
+    let meterPending = false
+    let projectPending = false
+    let enginePending = false
+    const meterTimer = window.setInterval(() => {
+      if (audioChanging.current || document.hidden || meterPending) return
+      meterPending = true
+      void getMeters().then(setMeters).catch(() => undefined).finally(() => { meterPending = false })
+    }, 1000 / 30)
     const projectTimer = isTauri
-      ? window.setInterval(() => void getProject().then(acceptProject).catch(() => undefined), 750)
+      ? window.setInterval(() => {
+        if (audioChanging.current || document.hidden || projectPending) return
+        projectPending = true
+        const revision = audioChange.current
+        void getProject().then(next => {
+          if (!audioChanging.current && revision === audioChange.current) acceptProject(next)
+        }).catch(() => undefined).finally(() => { projectPending = false })
+      }, 750)
       : undefined
-    const engineTimer = window.setInterval(() => void getEngineStatus().then(setEngine).catch(() => undefined), 2000)
+    const engineTimer = window.setInterval(() => {
+      if (audioChanging.current || document.hidden || enginePending) return
+      enginePending = true
+      const revision = audioChange.current
+      void Promise.all([getEngineStatus(), getSystemAudioStatus(), getMicrophoneSharingStatus(), getDevices()]).then(([nextEngine, nextSystemAudio, nextSharing, nextDevices]) => {
+        if (audioChanging.current || revision !== audioChange.current) return
+        setEngine(nextEngine)
+        setSystemAudio(nextSystemAudio)
+        setMicrophoneSharingState(nextSharing)
+        setDevices(nextDevices)
+      }).catch(() => undefined).finally(() => { enginePending = false })
+    }, 2000)
+    const onVisible = () => {
+      if (!document.hidden && !audioChanging.current) void refresh().catch(reason => setError(String(reason)))
+    }
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
       window.clearInterval(meterTimer)
       if (projectTimer !== undefined) window.clearInterval(projectTimer)
       window.clearInterval(engineTimer)
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [acceptProject, refresh])
 
@@ -99,15 +134,20 @@ export function App() {
 
   useEffect(() => {
     if (!isTauri) return
-    let unlisten: (() => void) | undefined
-    const registration = listen<boolean>('faderry-mini-mode', event => setMini(event.payload))
-      .then(dispose => { unlisten = dispose })
-    return () => { void registration.then(() => unlisten?.()) }
-  }, [])
+    const update = () => {
+      if (!audioChanging.current) void refresh().catch(reason => setError(String(reason)))
+    }
+    const registrations = [
+      listen<boolean>('faderry-mini-mode', event => setMini(event.payload)),
+      listen('faderry-audio-ready', update),
+      listen('faderry-window-shown', update),
+    ]
+    return () => { for (const registration of registrations) void registration.then(dispose => dispose()) }
+  }, [refresh])
 
   const commit = async (next: Project, action?: { command: string; args: Record<string, unknown> }) => {
     const previous = projectRef.current
-    if (previous) history.current = [...history.current.slice(-39), structuredClone(previous)]
+    if (previous) history.current = [...history.current.slice(-39), { project: structuredClone(previous), sharing: microphoneSharing.autoStart }]
     acceptProject(next)
     setError('')
     if (!action || !isTauri) return
@@ -178,13 +218,21 @@ export function App() {
   }
 
   const undo = async () => {
+    if (audioChanging.current) return
     const previous = history.current.pop()
     if (!previous) return
+    audioChanging.current = true
+    audioChange.current += 1
     try {
-      await restoreProject(previous)
-      acceptProject(previous)
+      if (isTauri && (microphoneSharing.autoStart || previous.sharing)) {
+        setMicrophoneSharingState(await setMicrophoneSharing(previous.project, previous.sharing))
+      } else {
+        await restoreProject(previous.project)
+      }
+      acceptProject(previous.project)
       setError('')
-    } catch (reason) { setError(String(reason)) }
+    } catch (reason) { history.current.push(previous); setError(String(reason)) }
+    finally { audioChanging.current = false }
   }
 
   const changeInputDevice = async (deviceId: string) => {
@@ -199,7 +247,7 @@ export function App() {
 
   const setMicMonitoring = async (selection: MicSelection, enabled: boolean, shareWithApps: boolean) => {
     const current = projectRef.current
-    if (!current || !devices) return
+    if (!current || !devices || audioChanging.current) return
     let next = current
     if (enabled) {
       next = createMicMonitorProject(current, devices, selection, shareWithApps)
@@ -213,15 +261,47 @@ export function App() {
         })),
       }
     }
-    if (isTauri && (microphoneSharing.autoStart || (enabled && shareWithApps))) {
-      setMicrophoneSharingState(await setMicrophoneSharing(next, enabled && shareWithApps))
-    } else {
-      await restoreProject(next)
+    audioChanging.current = true
+    audioChange.current += 1
+    try {
+      if (isTauri && (microphoneSharing.autoStart || (enabled && shareWithApps))) {
+        setMicrophoneSharingState(await setMicrophoneSharing(next, enabled && shareWithApps))
+      } else {
+        await restoreProject(next)
+      }
+      history.current = [...history.current.slice(-39), { project: structuredClone(current), sharing: microphoneSharing.autoStart }]
+      acceptProject(next)
+      setError('')
+      void getEngineStatus().then(setEngine).catch(() => undefined)
+    } finally {
+      audioChanging.current = false
     }
-    history.current = [...history.current.slice(-39), structuredClone(current)]
-    acceptProject(next)
-    setError('')
-    void getEngineStatus().then(setEngine).catch(() => undefined)
+  }
+
+  const setMicSharing = async (selection: MicSelection, enabled: boolean) => {
+    const current = projectRef.current
+    if (!current || audioChanging.current) return
+    audioChanging.current = true
+    audioChange.current += 1
+    try {
+      // Refresh here so installing VB-CABLE or plugging in a mic needs no extra Apply step.
+      const available = enabled ? await getDevices(true) : devices
+      if (!available) throw new Error('Audio devices are not available. Refresh devices and try again.')
+      const next = createMicSharingProject(current, available, selection, enabled)
+      if (isTauri) setMicrophoneSharingState(await setMicrophoneSharing(next, enabled))
+      else await restoreProject(next)
+      history.current = [...history.current.slice(-39), { project: structuredClone(current), sharing: microphoneSharing.autoStart }]
+      acceptProject(next)
+      setDevices(available)
+      setError('')
+      // Optional status reads must not turn a successful connection into an error.
+      await Promise.allSettled([getEngineStatus().then(setEngine), getDevices().then(setDevices)])
+    } catch (reason) {
+      await Promise.allSettled([getProject().then(acceptProject), getMicrophoneSharingStatus().then(setMicrophoneSharingState)])
+      throw reason
+    } finally {
+      audioChanging.current = false
+    }
   }
 
   const toggleSystemAudio = async (enabled: boolean) => {
@@ -235,7 +315,7 @@ export function App() {
   }
 
   const refreshDevices = async () => {
-    setDevices(await getDevices())
+    setDevices(await getDevices(true))
   }
 
   const changeInputChannel = async (input: number, channel: number) => {
@@ -335,10 +415,10 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   })
 
-  if (!project || !meters || !devices) return <div className="boot"><Activity size={18} /> Loading Faderry...</div>
+  if (!project) return <div className="boot" role="status"><Activity size={18} />{error || 'Loading Faderry...'}{error && <button onClick={() => { setError(''); void refresh().catch(reason => setError(String(reason))) }}>{locale === 'zh' ? '重试' : 'Retry'}</button>}</div>
   const selectedInput = project.inputs[selected.type === 'input' ? selected.index : 0]
   const selectedBus = project.buses[selected.type === 'bus' ? selected.index : 0]
-  const engineName = engine?.backend ?? (isTauri ? 'Starting' : t.offline)
+  const engineName = engine?.backend === 'Starting' ? (locale === 'zh' ? '正在连接音频设备…' : 'Connecting audio…') : engine?.backend ?? (isTauri ? 'Starting' : t.offline)
 
   return <div className="app-shell" data-mini={mini} data-workspace={workspaceMode}>
     <header className="topbar">
@@ -375,7 +455,7 @@ export function App() {
       onMute={() => updateInput(0, { mute: !project.inputs[0].mute })}
       onOutputMute={() => updateBus(0, { mute: !project.buses[0].mute })}
       onMonitor={setMicMonitoring} onOpenSoundSettings={openSoundSettings} onOpenCablePage={openVirtualCablePage} onInstallCable={installVirtualCable}
-      systemAudio={systemAudio} onSystemAudio={toggleSystemAudio} microphoneSharing={microphoneSharing}
+      systemAudio={systemAudio} onSystemAudio={toggleSystemAudio} microphoneSharing={microphoneSharing} onSharing={setMicSharing}
       onSave={() => void doSave()} onUndo={() => void undo()} onRefresh={refreshDevices}
     /> : <div className="workbench">
       <aside className="sidebar left-sidebar">

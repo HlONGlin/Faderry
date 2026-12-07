@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use faderry_audio_io::{AudioBackend, AudioStream, NullBackend, PlatformBackend};
+use faderry_audio_io::{
+    AudioBackend, AudioStream, CaptureNotifier, NullBackend, PlatformBackend, discard_stale_frames,
+};
 use faderry_dsp::{DelayLine, GraphicEq31, Limiter, LowCut};
 use faderry_graph::Project;
 use faderry_ipc::{BusMeter, Cmd, MeterFrame, Peak, Target};
@@ -39,12 +41,21 @@ pub struct AudioEngine {
     meters: Mutex<rtrb::Consumer<MeterFrame>>,
     latest_meter: Mutex<MeterFrame>,
     running: std::sync::Arc<AtomicBool>,
+    notifier: std::sync::Arc<CaptureNotifier>,
     stream_error: std::sync::Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
     status: EngineStatus,
 }
 
 impl AudioEngine {
+    /// A silent placeholder while the desktop connects devices in the background.
+    /// This starts no worker and opens no audio device.
+    pub fn pending() -> Self {
+        let mut engine = Self::idle("Connecting audio devices".to_owned());
+        engine.status.backend = "Starting".to_owned();
+        engine
+    }
+
     pub fn list_devices() -> DeviceLists {
         let backend = PlatformBackend;
         match (backend.list_inputs(), backend.list_outputs()) {
@@ -215,10 +226,10 @@ impl AudioEngine {
     ) -> anyhow::Result<Self> {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(256);
         let (meter_tx, meter_rx) = rtrb::RingBuffer::new(32);
-        let input_channels = capture_channels.len().max(1);
-        let (capture_tx, capture_rx) = rtrb::RingBuffer::new(BLOCK * input_channels * 64);
-        let capture_stream =
-            backend.open_capture(input_id, sample_rate, BLOCK, &capture_channels, capture_tx)?;
+        // Capacity absorbs large native packets; the consumer trims excessive
+        // backlog without restricting the packet sizes a driver can deliver.
+        let queue_frames = BLOCK * 64;
+        let notifier = std::sync::Arc::new(CaptureNotifier::default());
         let outputs = backend.list_outputs()?;
         let mut playback_streams = Vec::with_capacity(BUSES);
         let mut playback_producers = Vec::with_capacity(BUSES);
@@ -259,21 +270,41 @@ impl AudioEngine {
             };
             channels.dedup();
             let ring_channels = channels.len().clamp(1, 2);
-            let (producer, consumer) = rtrb::RingBuffer::new(BLOCK * ring_channels * 64);
-            let stream =
-                backend.open_playback(&output.id, sample_rate, BLOCK, &channels, consumer)?;
+            let (producer, consumer) = rtrb::RingBuffer::new(queue_frames * ring_channels);
+            let stream = backend.open_playback(
+                &output.id,
+                sample_rate,
+                BLOCK,
+                &channels,
+                std::sync::Arc::clone(&notifier),
+                consumer,
+            )?;
             playback_streams.push(stream);
             playback_producers.push(Some(producer));
             playback_channels.push(ring_channels);
         }
+        // Do all expensive setup before capture starts, so its queue contains
+        // fresh microphone audio when the processing thread begins.
+        let processor = Processor::new(project, sample_rate);
+        let input_channels = capture_channels.len().max(1);
+        let (capture_tx, capture_rx) = rtrb::RingBuffer::new(queue_frames * input_channels);
+        let capture_stream = backend.open_capture(
+            input_id,
+            sample_rate,
+            BLOCK,
+            &capture_channels,
+            std::sync::Arc::clone(&notifier),
+            capture_tx,
+        )?;
         let running = std::sync::Arc::new(AtomicBool::new(true));
         let worker_running = std::sync::Arc::clone(&running);
         let stream_error = std::sync::Arc::new(Mutex::new(None));
         let worker_stream_error = std::sync::Arc::clone(&stream_error);
-        let processor = Processor::new(project, sample_rate);
+        let worker_notifier = std::sync::Arc::clone(&notifier);
         let worker = thread::Builder::new()
             .name("faderry-process".to_owned())
             .spawn(move || {
+                worker_notifier.register(thread::current());
                 process_loop(
                     processor,
                     input_channels,
@@ -284,6 +315,7 @@ impl AudioEngine {
                     meter_tx,
                     capture_stream,
                     playback_streams,
+                    worker_notifier,
                     worker_running,
                     worker_stream_error,
                 )
@@ -293,6 +325,7 @@ impl AudioEngine {
             meters: Mutex::new(meter_rx),
             latest_meter: Mutex::new(MeterFrame::default()),
             running,
+            notifier,
             stream_error,
             worker: Some(worker),
             status,
@@ -307,6 +340,7 @@ impl AudioEngine {
             meters: Mutex::new(meters),
             latest_meter: Mutex::new(MeterFrame::default()),
             running: std::sync::Arc::new(AtomicBool::new(false)),
+            notifier: std::sync::Arc::new(CaptureNotifier::default()),
             stream_error: std::sync::Arc::new(Mutex::new(Some(error.clone()))),
             worker: None,
             status: EngineStatus {
@@ -323,6 +357,7 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.notifier.wake();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -340,6 +375,7 @@ fn process_loop(
     mut meters: rtrb::Producer<MeterFrame>,
     capture_stream: Box<dyn AudioStream>,
     playback_streams: Vec<Box<dyn AudioStream>>,
+    notifier: std::sync::Arc<CaptureNotifier>,
     running: std::sync::Arc<AtomicBool>,
     stream_error: std::sync::Arc<Mutex<Option<String>>>,
 ) {
@@ -364,16 +400,25 @@ fn process_loop(
         && playback_streams.iter().all(|stream| stream.is_running())
     {
         if capture.slots() < block_samples {
-            if last_capture.elapsed() > Duration::from_secs(3) {
+            let elapsed = last_capture.elapsed();
+            if elapsed > Duration::from_secs(3) {
                 if let Ok(mut error) = stream_error.lock() {
                     *error = Some("No microphone samples received for 3 seconds. Check microphone access in Windows Settings and reconnect the device.".to_owned());
                 }
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
+            thread::park_timeout(Duration::from_secs(3).saturating_sub(elapsed));
             continue;
         }
         last_capture = Instant::now();
+        let discarded = discard_stale_frames(
+            &mut capture,
+            input_channels,
+            notifier.packet_frames(),
+            BLOCK,
+            sample_rate,
+        );
+        xruns = xruns.saturating_add(discarded as u64);
         while let Ok(command) = commands.pop() {
             apply_command(&mut processor, command, sample_rate);
         }
@@ -401,7 +446,7 @@ fn process_loop(
                 let pushed = if playback_channels[bus] == 1 {
                     queue.push((left + right) * 0.5).is_ok()
                 } else {
-                    queue.push(left).is_ok() && queue.push(right).is_ok()
+                    queue.push_entire_slice(&[left, right]).is_ok()
                 };
                 if !pushed {
                     xruns = xruns.saturating_add(1);
@@ -1043,6 +1088,212 @@ fn complete_project(mut project: Project) -> Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn desktop_placeholder_starts_no_audio_or_processing_thread() {
+        let engine = AudioEngine::pending();
+        let status = engine.status();
+        assert!(!status.running);
+        assert_eq!(status.backend, "Starting");
+        assert!(engine.worker.is_none());
+        assert_eq!(engine.meter_snapshot().seq, 0);
+    }
+
+    struct SetupBackend {
+        calls: Mutex<Vec<&'static str>>,
+        worker_checked: mpsc::Sender<()>,
+    }
+
+    struct SetupStream(Option<mpsc::Sender<()>>);
+
+    impl AudioStream for SetupStream {
+        fn stop(&mut self) {}
+
+        fn is_running(&self) -> bool {
+            if let Some(checked) = &self.0 {
+                let _ = checked.send(());
+            }
+            true
+        }
+    }
+
+    impl AudioBackend for SetupBackend {
+        fn name(&self) -> &'static str {
+            "setup test"
+        }
+
+        fn list_inputs(&self) -> anyhow::Result<Vec<faderry_audio_io::DeviceInfo>> {
+            NullBackend.list_inputs()
+        }
+
+        fn list_outputs(&self) -> anyhow::Result<Vec<faderry_audio_io::DeviceInfo>> {
+            self.calls.lock().unwrap().push("list outputs");
+            NullBackend.list_outputs()
+        }
+
+        fn open_capture(
+            &self,
+            _dev: &str,
+            _sr: u32,
+            _block: usize,
+            _chans: &[u16],
+            _notifier: Arc<CaptureNotifier>,
+            _sink: rtrb::Producer<f32>,
+        ) -> anyhow::Result<Box<dyn AudioStream>> {
+            self.calls.lock().unwrap().push("capture");
+            Ok(Box::new(SetupStream(Some(self.worker_checked.clone()))))
+        }
+
+        fn open_playback(
+            &self,
+            _dev: &str,
+            _sr: u32,
+            _block: usize,
+            _chans: &[u16],
+            _notifier: Arc<CaptureNotifier>,
+            _src: rtrb::Consumer<f32>,
+        ) -> anyhow::Result<Box<dyn AudioStream>> {
+            self.calls.lock().unwrap().push("playback");
+            Ok(Box::new(SetupStream(None)))
+        }
+    }
+
+    #[test]
+    fn output_setup_precedes_capture_and_idle_shutdown_wakes_worker() {
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let backend = SetupBackend {
+            calls: Mutex::new(Vec::new()),
+            worker_checked: checked_tx,
+        };
+        let mut project = complete_project(Project::default());
+        project.buses[1].device_id = "second-output".to_owned();
+        let engine = AudioEngine::start_streams(
+            project,
+            &backend,
+            "test-input",
+            "null-output",
+            48_000,
+            vec![0],
+            EngineStatus {
+                running: true,
+                backend: backend.name().to_owned(),
+                input_device: "Test Input".to_owned(),
+                output_device: "Test Output".to_owned(),
+                error: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            ["list outputs", "playback", "playback", "capture"]
+        );
+        checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // No capture samples are produced, so the processor waits for its
+        // notifier. Drop must wake it rather than wait for the 3-second watchdog.
+        let started = Instant::now();
+        drop(engine);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn null_engine_processes_audio_with_capture_notifications() {
+        let engine = AudioEngine::start_null(complete_project(Project::default()), None);
+        let started = Instant::now();
+        while engine.meter_snapshot().seq == 0 && started.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            engine.meter_snapshot().seq > 0,
+            "capture never woke the processor"
+        );
+        assert!(engine.status().running);
+        assert!(engine.status().error.is_none());
+    }
+
+    /// Run with --release --ignored --nocapture; never opens or switches audio devices.
+    #[test]
+    #[ignore]
+    fn benchmark_processing() {
+        for scenario in ["microphone_flat", "mixer_sparse_eq", "mixer_full_eq"] {
+            let mut project = Project::default();
+            if scenario == "microphone_flat" {
+                project.routes.retain(|route| route.input == 0);
+                project.routes.push(faderry_graph::Route {
+                    input: 0,
+                    bus: 1,
+                    on: true,
+                });
+                project.inputs[0].gain_db = 12.0;
+                project.buses[0].mute = true;
+            } else {
+                project.routes = (0..INPUTS)
+                    .flat_map(|input| {
+                        (0..BUSES).map(move |bus| faderry_graph::Route {
+                            input: input as u8,
+                            bus: bus as u8,
+                            on: true,
+                        })
+                    })
+                    .collect();
+                for input in &mut project.inputs {
+                    for (band, gain) in input.eq.bands.iter_mut().enumerate() {
+                        if scenario == "mixer_full_eq" || band % 10 == 0 {
+                            *gain = 1.5;
+                        }
+                    }
+                }
+                for bus in &mut project.buses {
+                    bus.eq.bands = project.inputs[0].eq.bands;
+                }
+            }
+            let mut elapsed = Vec::new();
+            let mut checksum = 0.0_f64;
+            for _ in 0..5 {
+                let mut processor = Processor::new(project.clone(), 48_000);
+                let input: Vec<[f32; INPUTS]> = (0..1024)
+                    .map(|frame| {
+                        std::array::from_fn(|channel| {
+                            ((frame + channel * 11) as f32 * 0.071).sin() * 0.05
+                        })
+                    })
+                    .collect();
+                for samples in &input {
+                    std::hint::black_box(processor.process_frame(std::hint::black_box(samples)));
+                }
+                let started = Instant::now();
+                for frame in 0..48_000 {
+                    let (outputs, _, _, _) = std::hint::black_box(
+                        processor.process_frame(std::hint::black_box(&input[frame % input.len()])),
+                    );
+                    checksum += f64::from(outputs[1][0] + outputs[0][1]);
+                }
+                elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            elapsed.sort_by(f64::total_cmp);
+            println!(
+                "{}",
+                serde_json::json!({ "benchmark": scenario, "frames": 48000, "sample_rate": 48000, "runs_ms": elapsed, "median_ms": elapsed[2], "checksum": checksum })
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_device_enumeration() {
+        let mut elapsed = Vec::new();
+        let mut count = (0, 0);
+        for _ in 0..6 {
+            let started = Instant::now();
+            let devices = AudioEngine::list_devices();
+            elapsed.push(started.elapsed().as_secs_f64() * 1000.0);
+            count = (devices.inputs.len(), devices.outputs.len());
+        }
+        println!(
+            "{}",
+            serde_json::json!({ "benchmark": "device_enumeration", "runs_ms": elapsed, "inputs": count.0, "outputs": count.1 })
+        );
+    }
 
     fn routed_bus_level(processor: &mut Processor) -> f32 {
         let mut samples = [0.0_f32; INPUTS];

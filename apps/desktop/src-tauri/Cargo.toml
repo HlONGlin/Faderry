@@ -1,6 +1,6 @@
 [package]
 name = "faderry-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Faderry desktop audio mixer"
 authors = ["Faderry contributors"]
 edition = "2021"

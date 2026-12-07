@@ -41,18 +41,26 @@ impl AudioBackend for NullBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
+        notifier: std::sync::Arc<crate::CaptureNotifier>,
         mut sink: rtrb::Producer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         validate_stream(sr, block, chans)?;
         let channels = chans.len().max(1);
         let samples_per_block = block.saturating_mul(channels);
         let period = Duration::from_secs_f64(block as f64 / f64::from(sr));
+        let worker_notifier = std::sync::Arc::clone(&notifier);
         let stream = ThreadStream::spawn("faderry-null-capture", move |running| {
             let mut deadline = Instant::now();
             while running.load(Ordering::Acquire) {
-                for _ in 0..samples_per_block {
-                    let _ = sink.push(0.0);
+                for _ in 0..(samples_per_block / channels) {
+                    if sink.slots() < channels {
+                        continue;
+                    }
+                    for _ in 0..channels {
+                        let _ = sink.push(0.0);
+                    }
                 }
+                worker_notifier.notify(block);
                 deadline += period;
                 wait_for_tick(&running, &mut deadline, period);
             }
@@ -67,6 +75,7 @@ impl AudioBackend for NullBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
+        _notifier: std::sync::Arc<crate::CaptureNotifier>,
         mut src: rtrb::Consumer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         validate_stream(sr, block, chans)?;

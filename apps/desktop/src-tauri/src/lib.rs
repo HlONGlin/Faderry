@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,11 @@ use faderry_graph::Project;
 use faderry_ipc::{Cmd, MeterFrame, Target};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+mod devices;
+use devices::DeviceCache;
 
 /// Passed by the login entry so Faderry starts in the tray and waits for audio devices.
 const AUTOSTART_ARG: &str = "--autostart";
@@ -24,6 +28,10 @@ pub struct AppState {
     microphone_sharing: Arc<Mutex<MicrophoneSharingPreferences>>,
     /// Last project written to disk, so the autosave loop only writes real changes.
     last_saved: Arc<Mutex<Option<Project>>>,
+    devices: DeviceCache,
+    initializing: AtomicBool,
+    exiting: AtomicBool,
+    startup_handoff: Mutex<()>,
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
@@ -70,12 +78,37 @@ struct MicrophoneSharingStatus {
 
 impl AppState {
     fn new() -> Self {
+        // Only load local preferences here. Single-instance detection and window
+        // creation must happen before any driver calls or audio device waits.
+        let project = load_from_path(&default_project_path()).unwrap_or_default();
+        Self {
+            project: Arc::new(Mutex::new(project)),
+            engine: Arc::new(Mutex::new(AudioEngine::pending())),
+            auto_start: Arc::new(Mutex::new(auto_start_enabled())),
+            system_audio: Arc::new(Mutex::new(load_system_audio_preferences())),
+            previous_system_project: Arc::new(Mutex::new(None)),
+            microphone_sharing: Arc::new(Mutex::new(load_microphone_sharing_preferences())),
+            last_saved: Arc::new(Mutex::new(None)),
+            devices: DeviceCache::default(),
+            initializing: AtomicBool::new(true),
+            exiting: AtomicBool::new(false),
+            startup_handoff: Mutex::new(()),
+        }
+    }
+
+    fn initialize_audio(&self, launched_at_login: bool) -> Result<(), String> {
+        if launched_at_login {
+            wait_for_saved_devices(self, Duration::from_secs(45));
+        }
+        if self.exiting.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let base_project = load_from_path(&default_project_path()).unwrap_or_default();
         let mut project = base_project.clone();
         let mut preferences = load_system_audio_preferences();
         let mut microphone_preferences = load_microphone_sharing_preferences();
         let mut previous_system_project = None;
-        let devices = AudioEngine::list_devices();
+        let devices = self.devices.get(false);
         migrate_legacy_system_audio_preferences(&mut preferences, &devices);
         let mut microphone_start = None;
         if microphone_preferences.auto_start {
@@ -97,7 +130,7 @@ impl AppState {
                     let restore_input = find_microphone_restore_endpoint(
                         &devices,
                         &microphone_preferences,
-                        cable_capture,
+                        &source.id,
                     );
                     if let Some(restore_input) = restore_input {
                         microphone_preferences.restore_input_id = Some(restore_input.id.clone());
@@ -138,15 +171,27 @@ impl AppState {
             }
         }
         let mut engine = AudioEngine::start(project.clone());
+        // A quit during startup must either cancel before changing the default
+        // microphone, or see the fully published state so it can restore it.
+        let _handoff = self
+            .startup_handoff
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if self.exiting.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let engine_status = engine.status();
         if let Some((cable_id, restore_id)) = microphone_start {
             if engine_status.running
                 && engine_status.backend.contains("WASAPI")
                 && set_default_endpoint(&cable_id).is_ok()
             {
+                self.devices.note_default(&cable_id);
                 let _ = save_microphone_sharing_preferences(&microphone_preferences);
             } else {
-                let _ = set_default_endpoint(&restore_id);
+                if set_default_endpoint(&restore_id).is_ok() {
+                    self.devices.note_default(&restore_id);
+                }
                 project = base_project.clone();
                 engine = AudioEngine::start(project.clone());
             }
@@ -165,21 +210,32 @@ impl AppState {
             // Refresh legacy entries so moved or previously unquoted paths keep working.
             let _ = refresh_auto_start();
         }
-        Self {
-            project: Arc::new(Mutex::new(project)),
-            engine: Arc::new(Mutex::new(engine)),
-            auto_start: Arc::new(Mutex::new(auto_start)),
-            system_audio: Arc::new(Mutex::new(preferences)),
-            previous_system_project: Arc::new(Mutex::new(previous_system_project)),
-            microphone_sharing: Arc::new(Mutex::new(microphone_preferences)),
-            last_saved: Arc::new(Mutex::new(None)),
-        }
+        *self.project.lock().map_err(|error| error.to_string())? = project;
+        *self.engine.lock().map_err(|error| error.to_string())? = engine;
+        *self.auto_start.lock().map_err(|error| error.to_string())? = auto_start;
+        *self
+            .system_audio
+            .lock()
+            .map_err(|error| error.to_string())? = preferences;
+        *self
+            .previous_system_project
+            .lock()
+            .map_err(|error| error.to_string())? = previous_system_project;
+        *self
+            .microphone_sharing
+            .lock()
+            .map_err(|error| error.to_string())? = microphone_preferences;
+        self.initializing.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Writes the user's project to the default location. While system capture is
     /// active the live project is a temporary loopback layout, so the saved
     /// microphone project is left untouched.
     fn persist_project(&self) -> anyhow::Result<()> {
+        if self.initializing.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let system_active = self
             .previous_system_project
             .lock()
@@ -392,18 +448,24 @@ fn find_cable_endpoints<'a>(
 fn find_microphone_restore_endpoint<'a>(
     devices: &'a DeviceLists,
     preferences: &MicrophoneSharingPreferences,
-    cable_capture: &faderry_audio_io::DeviceInfo,
+    source_id: &str,
 ) -> Option<&'a faderry_audio_io::DeviceInfo> {
-    devices
-        .inputs
-        .iter()
-        .find(|device| device.is_default && device.id != cable_capture.id)
+    let physical = || {
+        devices
+            .inputs
+            .iter()
+            .filter(|device| is_physical_microphone(device))
+    };
+    physical()
+        .find(|device| device.is_default)
         .or_else(|| {
             preferences
                 .restore_input_id
                 .as_deref()
-                .and_then(|id| devices.inputs.iter().find(|device| device.id == id))
+                .and_then(|id| physical().find(|device| device.id == id))
         })
+        // Windows may already be set to CABLE Output before sharing is enabled.
+        .or_else(|| physical().find(|device| device.id == source_id))
 }
 
 fn is_cable_playback(device: &faderry_audio_io::DeviceInfo) -> bool {
@@ -475,7 +537,7 @@ fn follow_default_microphone(state: &AppState) {
     if !preferences.auto_start {
         return;
     }
-    let devices = AudioEngine::list_devices();
+    let devices = state.devices.get(false);
     if !devices.backend.contains("WASAPI") {
         return;
     }
@@ -708,22 +770,38 @@ mod windows_audio {
 }
 
 #[tauri::command]
-fn get_project(state: State<'_, AppState>) -> Result<Project, String> {
-    state
-        .project
-        .lock()
-        .map(|project| project.clone())
-        .map_err(|error| error.to_string())
+async fn get_project(app: AppHandle) -> Result<Project, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .project
+            .lock()
+            .map(|project| project.clone())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn get_audio_devices() -> DeviceLists {
-    AudioEngine::list_devices()
+async fn get_audio_devices(app: AppHandle, refresh: Option<bool>) -> Result<DeviceLists, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .devices
+            .get(refresh.unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn get_system_audio_status(state: State<'_, AppState>) -> Result<SystemAudioStatus, String> {
-    let devices = AudioEngine::list_devices();
+async fn get_system_audio_status(app: AppHandle) -> Result<SystemAudioStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || system_audio_status(&app.state::<AppState>()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn system_audio_status(state: &AppState) -> Result<SystemAudioStatus, String> {
+    let devices = state.devices.snapshot();
     let preferences = state
         .system_audio
         .lock()
@@ -763,10 +841,16 @@ fn get_system_audio_status(state: State<'_, AppState>) -> Result<SystemAudioStat
 }
 
 #[tauri::command]
-fn get_microphone_sharing_status(
-    state: State<'_, AppState>,
-) -> Result<MicrophoneSharingStatus, String> {
-    let devices = AudioEngine::list_devices();
+async fn get_microphone_sharing_status(app: AppHandle) -> Result<MicrophoneSharingStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        microphone_sharing_status(&app.state::<AppState>())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn microphone_sharing_status(state: &AppState) -> Result<MicrophoneSharingStatus, String> {
+    let devices = state.devices.snapshot();
     let preferences = state
         .microphone_sharing
         .lock()
@@ -775,7 +859,14 @@ fn get_microphone_sharing_status(
     let endpoints = find_cable_endpoints(&devices, &preferences);
     let project = state.project.lock().map_err(|error| error.to_string())?;
     let default_input = devices.inputs.iter().find(|device| device.is_default);
-    let active = preferences.auto_start
+    let engine = state
+        .engine
+        .lock()
+        .map_err(|error| error.to_string())?
+        .status();
+    let active = engine.running
+        && engine.backend.contains("WASAPI")
+        && preferences.auto_start
         && endpoints.is_some_and(|(playback, capture)| {
             default_input.is_some_and(|device| device.id == capture.id)
                 && is_microphone_sharing_project(&project, playback)
@@ -790,7 +881,20 @@ fn get_microphone_sharing_status(
 }
 
 #[tauri::command]
-fn set_microphone_sharing(
+async fn set_microphone_sharing(
+    app: AppHandle,
+    project: Project,
+    enabled: bool,
+) -> Result<MicrophoneSharingStatus, String> {
+    // Opening audio streams can take seconds. Keep the UI responsive while connecting.
+    tauri::async_runtime::spawn_blocking(move || {
+        set_microphone_sharing_inner(app.state::<AppState>(), project, enabled)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn set_microphone_sharing_inner(
     state: State<'_, AppState>,
     project: Project,
     enabled: bool,
@@ -822,19 +926,18 @@ fn set_microphone_sharing(
                 "Route the microphone to the VB-CABLE output bus before sharing it".to_owned(),
             );
         }
-        if !devices
-            .inputs
-            .iter()
-            .any(|device| device.id == project.inputs[0].device_id && device.id != cable_capture.id)
-        {
+        if !devices.inputs.iter().any(|device| {
+            device.id == project.inputs[0].device_id && is_physical_microphone(device)
+        }) {
             return Err("Select a physical microphone before sharing processed audio".to_owned());
         }
         project.validate().map_err(|error| error.to_string())?;
-        let restore_input =
-            find_microphone_restore_endpoint(&devices, &current_preferences, cable_capture)
-                .ok_or_else(|| {
-                    "Could not determine the Windows microphone to restore".to_owned()
-                })?;
+        let restore_input = find_microphone_restore_endpoint(
+            &devices,
+            &current_preferences,
+            &project.inputs[0].device_id,
+        )
+        .ok_or_else(|| "Could not determine the Windows microphone to restore".to_owned())?;
         let mut next_preferences = current_preferences.clone();
         next_preferences.auto_start = true;
         next_preferences.restore_input_id = Some(restore_input.id.clone());
@@ -914,7 +1017,8 @@ fn set_microphone_sharing(
             .lock()
             .map_err(|error| error.to_string())? = cleared_preferences;
     }
-    get_microphone_sharing_status(state)
+    state.devices.get(true);
+    microphone_sharing_status(&state)
 }
 
 #[tauri::command]
@@ -1000,31 +1104,40 @@ fn set_system_audio_routing(
         *preferences = SystemAudioPreferences::default();
         save_system_audio_preferences(&preferences).map_err(|error| error.to_string())?;
     }
-    get_system_audio_status(state)
+    state.devices.get(true);
+    system_audio_status(&state)
 }
 
 #[tauri::command]
 fn get_meters(state: State<'_, AppState>) -> MeterFrame {
     state
         .engine
-        .lock()
+        .try_lock()
         .map(|engine| engine.meter_snapshot())
         .unwrap_or_default()
 }
 
 #[tauri::command]
-fn get_engine_status(state: State<'_, AppState>) -> EngineStatus {
-    state
-        .engine
-        .lock()
-        .map(|engine| engine.status())
-        .unwrap_or(EngineStatus {
-            running: false,
-            backend: "Unavailable".to_owned(),
-            input_device: String::new(),
-            output_device: String::new(),
-            error: Some("engine state lock failed".to_owned()),
-        })
+async fn get_engine_status(app: AppHandle) -> Result<EngineStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if state.initializing.load(Ordering::Acquire) {
+            return Ok(EngineStatus {
+                running: false,
+                backend: "Starting".to_owned(),
+                input_device: String::new(),
+                output_device: String::new(),
+                error: None,
+            });
+        }
+        state
+            .engine
+            .lock()
+            .map(|engine| engine.status())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1787,58 +1900,68 @@ fn load_from_path(path: &PathBuf) -> anyhow::Result<Project> {
 
 pub fn run() {
     let launched_at_login = std::env::args().any(|arg| arg == AUTOSTART_ARG);
-    if launched_at_login {
-        // At login Windows may not have published audio endpoints yet.
-        wait_for_saved_devices(Duration::from_secs(45));
-    }
-    let state = AppState::new();
+    let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        get_project,
+        get_audio_devices,
+        get_system_audio_status,
+        set_system_audio_routing,
+        get_microphone_sharing_status,
+        set_microphone_sharing,
+        get_meters,
+        get_engine_status,
+        get_auto_start,
+        rename_input,
+        rename_bus,
+        restore_project,
+        set_input_device,
+        set_input_channel,
+        set_bus_device,
+        set_bus_channel,
+        set_input_gain,
+        set_input_pan,
+        set_input_mute,
+        set_input_solo,
+        set_input_pfl,
+        set_input_phase,
+        set_input_low_cut,
+        set_eq_band,
+        set_route,
+        set_bus_fader,
+        set_bus_mute,
+        set_bus_delay,
+        set_bus_limiter,
+        save_project,
+        save_project_as,
+        load_project,
+        load_project_from,
+        open_sound_settings,
+        open_virtual_cable_page,
+        install_virtual_cable,
+        set_auto_start,
+        set_mini_mode
+    ];
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(state)
-        .invoke_handler(tauri::generate_handler![
-            get_project,
-            get_audio_devices,
-            get_system_audio_status,
-            set_system_audio_routing,
-            get_microphone_sharing_status,
-            set_microphone_sharing,
-            get_meters,
-            get_engine_status,
-            get_auto_start,
-            rename_input,
-            rename_bus,
-            restore_project,
-            set_input_device,
-            set_input_channel,
-            set_bus_device,
-            set_bus_channel,
-            set_input_gain,
-            set_input_pan,
-            set_input_mute,
-            set_input_solo,
-            set_input_pfl,
-            set_input_phase,
-            set_input_low_cut,
-            set_eq_band,
-            set_route,
-            set_bus_fader,
-            set_bus_mute,
-            set_bus_delay,
-            set_bus_limiter,
-            save_project,
-            save_project_as,
-            load_project,
-            load_project_from,
-            open_sound_settings,
-            open_virtual_cable_page,
-            install_virtual_cable,
-            set_auto_start,
-            set_mini_mode
-        ])
+        .invoke_handler(move |invoke| {
+            let app = invoke.message.webview().app_handle().clone();
+            if let Some(state) = app.try_state::<AppState>() {
+                if state.initializing.load(Ordering::Acquire)
+                    && !command_allowed_during_startup(invoke.message.command())
+                {
+                    invoke
+                        .resolver
+                        .reject("Audio devices are still connecting. Please try again shortly.");
+                    return true;
+                }
+            }
+            commands(invoke)
+        })
         .setup(move |app| {
+            // The single-instance plugin has already handled secondary launches.
+            app.manage(AppState::new());
             let state = app.state::<AppState>();
             match ControlServer::start(ControlConfig {
                 port: state
@@ -1858,8 +1981,14 @@ pub fn run() {
                     })
                 },
                 send_command: {
+                    let app = app.handle().clone();
                     let engine = Arc::clone(&state.engine);
-                    Arc::new(move |command| apply_engine_command(&engine, command))
+                    Arc::new(move |command| {
+                        if app.state::<AppState>().initializing.load(Ordering::Acquire) {
+                            return Err("audio devices are still connecting".to_owned());
+                        }
+                        apply_engine_command(&engine, command)
+                    })
                 },
             }) {
                 Ok(control) => {
@@ -1867,7 +1996,6 @@ pub fn run() {
                 }
                 Err(error) => eprintln!("control API unavailable: {error}"),
             }
-            spawn_background_maintenance(app.handle().clone());
             let mute_mic = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyM);
             let master_down =
                 Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::ArrowDown);
@@ -1878,7 +2006,10 @@ pub fn run() {
             let engine = Arc::clone(&state.engine);
             if let Err(error) =
                 app.global_shortcut()
-                    .on_shortcut(mute_mic, move |_app, _shortcut, event| {
+                    .on_shortcut(mute_mic, move |app, _shortcut, event| {
+                        if app.state::<AppState>().initializing.load(Ordering::Acquire) {
+                            return;
+                        }
                         if event.state == ShortcutState::Pressed {
                             if let Ok(mut project) = project.lock() {
                                 if let Some(input) = project.inputs.first_mut() {
@@ -1901,7 +2032,10 @@ pub fn run() {
             let engine = Arc::clone(&state.engine);
             if let Err(error) =
                 app.global_shortcut()
-                    .on_shortcut(master_down, move |_app, _shortcut, event| {
+                    .on_shortcut(master_down, move |app, _shortcut, event| {
+                        if app.state::<AppState>().initializing.load(Ordering::Acquire) {
+                            return;
+                        }
                         if event.state == ShortcutState::Pressed {
                             if let Ok(mut project) = project.lock() {
                                 if let Some(bus) = project.buses.first_mut() {
@@ -1924,7 +2058,10 @@ pub fn run() {
             let engine = Arc::clone(&state.engine);
             if let Err(error) =
                 app.global_shortcut()
-                    .on_shortcut(master_up, move |_app, _shortcut, event| {
+                    .on_shortcut(master_up, move |app, _shortcut, event| {
+                        if app.state::<AppState>().initializing.load(Ordering::Acquire) {
+                            return;
+                        }
                         if event.state == ShortcutState::Pressed {
                             if let Ok(mut project) = project.lock() {
                                 if let Some(bus) = project.buses.first_mut() {
@@ -1980,6 +2117,7 @@ pub fn run() {
                 })
                 .build(app)?;
             app.manage(tray);
+            spawn_background_maintenance(app.handle().clone(), launched_at_login)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1993,6 +2131,14 @@ pub fn run() {
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             if let Some(state) = app.try_state::<AppState>() {
+                state.exiting.store(true, Ordering::Release);
+                let _handoff = state
+                    .startup_handoff
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.initializing.load(Ordering::Acquire) {
+                    return;
+                }
                 let _ = state.persist_project();
                 restore_system_audio_output(&state);
                 restore_microphone_input(&state);
@@ -2001,20 +2147,39 @@ pub fn run() {
     });
 }
 
+fn command_allowed_during_startup(command: &str) -> bool {
+    matches!(
+        command,
+        "get_project"
+            | "get_audio_devices"
+            | "get_system_audio_status"
+            | "get_microphone_sharing_status"
+            | "get_meters"
+            | "get_engine_status"
+            | "get_auto_start"
+            | "set_auto_start"
+            | "set_mini_mode"
+            | "open_sound_settings"
+            | "open_virtual_cable_page"
+            | "install_virtual_cable"
+    )
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = window.emit("faderry-window-shown", ());
     }
 }
 
 /// Blocks until the devices referenced by the saved project are present, or the timeout passes.
-fn wait_for_saved_devices(timeout: Duration) {
+fn wait_for_saved_devices(state: &AppState, timeout: Duration) {
     let project = load_from_path(&default_project_path()).unwrap_or_default();
     let started = Instant::now();
-    while started.elapsed() < timeout {
-        if saved_devices_present(&project, &AudioEngine::list_devices()) {
+    while started.elapsed() < timeout && !state.exiting.load(Ordering::Acquire) {
+        if saved_devices_present(&project, &state.devices.get(false)) {
             return;
         }
         std::thread::sleep(Duration::from_millis(1500));
@@ -2043,10 +2208,19 @@ fn saved_devices_present(project: &Project, devices: &DeviceLists) -> bool {
 }
 
 /// Autosaves project changes and reconnects audio after sleep, login or device loss.
-fn spawn_background_maintenance(app: AppHandle) {
+fn spawn_background_maintenance(app: AppHandle, launched_at_login: bool) -> std::io::Result<()> {
     let spawned = std::thread::Builder::new()
         .name("faderry-maintenance".to_owned())
         .spawn(move || {
+            let state = app.state::<AppState>();
+            if let Err(error) = state.initialize_audio(launched_at_login) {
+                eprintln!("audio startup failed: {error}");
+            }
+            if state.exiting.load(Ordering::Acquire) {
+                return;
+            }
+            state.initializing.store(false, Ordering::Release);
+            let _ = app.emit("faderry-audio-ready", ());
             let mut next_recovery = Instant::now() + Duration::from_secs(5);
             let mut failures: u32 = 0;
             loop {
@@ -2054,6 +2228,10 @@ fn spawn_background_maintenance(app: AppHandle) {
                 let Some(state) = app.try_state::<AppState>() else {
                     return;
                 };
+                if state.exiting.load(Ordering::Acquire) {
+                    return;
+                }
+                state.devices.get(false);
                 if let Err(error) = state.persist_project() {
                     eprintln!("autosave failed: {error}");
                 }
@@ -2070,9 +2248,7 @@ fn spawn_background_maintenance(app: AppHandle) {
                 }
             }
         });
-    if let Err(error) = spawned {
-        eprintln!("could not start background maintenance: {error}");
-    }
+    spawned.map(|_| ())
 }
 
 enum Recovery {
@@ -2103,7 +2279,7 @@ fn recover_engine(state: &AppState) -> Recovery {
         .inputs
         .first()
         .is_none_or(|input| input.device_id == "null-input")
-        || !saved_devices_present(&project, &AudioEngine::list_devices())
+        || !saved_devices_present(&project, &state.devices.get(false))
     {
         return Recovery::Waiting;
     }
@@ -2120,6 +2296,26 @@ fn recover_engine(state: &AppState) -> Recovery {
 #[cfg(test)]
 mod system_audio_tests {
     use super::*;
+
+    #[test]
+    fn startup_keeps_window_controls_available_but_protects_the_saved_audio_project() {
+        for command in [
+            "get_project",
+            "get_audio_devices",
+            "get_engine_status",
+            "set_mini_mode",
+        ] {
+            assert!(command_allowed_during_startup(command));
+        }
+        for command in [
+            "restore_project",
+            "save_project",
+            "set_input_gain",
+            "set_microphone_sharing",
+        ] {
+            assert!(!command_allowed_during_startup(command));
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -2364,7 +2560,7 @@ mod system_audio_tests {
         let devices = microphone_devices(false);
         let preferences = MicrophoneSharingPreferences::default();
         let (playback, capture) = find_cable_endpoints(&devices, &preferences).unwrap();
-        let restore = find_microphone_restore_endpoint(&devices, &preferences, capture).unwrap();
+        let restore = find_microphone_restore_endpoint(&devices, &preferences, "mic").unwrap();
         let project = microphone_share_project();
 
         assert_eq!(playback.id, "cable-playback");
@@ -2382,14 +2578,40 @@ mod system_audio_tests {
             cable_capture_id: Some("cable-capture".to_owned()),
             ..MicrophoneSharingPreferences::default()
         };
-        let (_, capture) = find_cable_endpoints(&devices, &preferences).unwrap();
-
         assert_eq!(
-            find_microphone_restore_endpoint(&devices, &preferences, capture)
+            find_microphone_restore_endpoint(&devices, &preferences, "mic")
                 .unwrap()
                 .id,
             "mic"
         );
+    }
+
+    #[test]
+    fn microphone_share_can_start_after_windows_was_manually_set_to_cable() {
+        let devices = microphone_devices(true);
+        let restore = find_microphone_restore_endpoint(
+            &devices,
+            &MicrophoneSharingPreferences::default(),
+            "mic",
+        )
+        .unwrap();
+        assert_eq!(restore.id, "mic");
+    }
+
+    #[test]
+    fn microphone_share_never_remembers_the_cable_as_the_original_microphone() {
+        let devices = microphone_devices(true);
+        let preferences = MicrophoneSharingPreferences {
+            restore_input_id: Some("cable-capture".to_owned()),
+            ..MicrophoneSharingPreferences::default()
+        };
+        assert_eq!(
+            find_microphone_restore_endpoint(&devices, &preferences, "mic")
+                .unwrap()
+                .id,
+            "mic"
+        );
+        assert!(find_microphone_restore_endpoint(&devices, &preferences, "gone").is_none());
     }
 
     #[test]

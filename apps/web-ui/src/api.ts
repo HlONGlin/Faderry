@@ -23,8 +23,8 @@ export async function getMeters(): Promise<MeterFrame> {
   return normalizeMeters(await invoke<RawMeterFrame>('get_meters'))
 }
 
-export async function getDevices(): Promise<DeviceLists> {
-  return isTauri ? invoke<DeviceLists>('get_audio_devices') : demoDevices()
+export async function getDevices(refresh = false): Promise<DeviceLists> {
+  return isTauri ? invoke<DeviceLists>('get_audio_devices', { refresh }) : demoDevices()
 }
 
 export async function getSystemAudioStatus(): Promise<SystemAudioStatus> {

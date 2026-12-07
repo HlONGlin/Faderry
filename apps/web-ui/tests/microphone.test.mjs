@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createMicMonitorProject, isMicSharedWithApps, isSingleMicMonitor, sortVirtualCableOutputs } from '../src/microphone.ts'
+import { createMicMonitorProject, createMicSharingProject, isMicSharedWithApps, isSingleMicMonitor, sortVirtualCableOutputs } from '../src/microphone.ts'
 
 globalThis.window = { __TAURI_INTERNALS__: { invoke: async () => undefined } }
 const { demoProject } = await import('../src/api.ts')
@@ -103,4 +103,68 @@ test('CABLE Input is preferred over the 16 channel cable, which has no matching 
     { name: 'CABLE Input (VB-Audio Virtual Cable)' },
   ])
   assert.deepEqual(sorted.map(device => device.name), ['CABLE Input (VB-Audio Virtual Cable)', 'CABLE In 16ch (VB-Audio Virtual Cable)'])
+})
+
+test('one click connects a fresh project using physical defaults and a matching cable', () => {
+  const original = demoProject()
+  original.inputs[0].gainDb = 16.7
+  const before = structuredClone(original)
+  const next = createMicSharingProject(original, devices, {
+    inputDeviceId: 'null-input', outputDeviceId: 'null-output', inputChannel: 99, outputChannel: 99,
+  }, true)
+  assert.equal(next.inputs[0].deviceId, 'mic')
+  assert.equal(next.inputs[0].gainDb, 16.7)
+  assert.equal(next.inputs[0].mute, false)
+  assert.deepEqual(next.inputs[0].channels, [0])
+  assert.equal(next.buses[0].deviceId, 'phones')
+  assert.equal(next.buses[0].mute, true)
+  assert.equal(next.buses[1].deviceId, 'cable')
+  assert.equal(next.buses[1].mute, false)
+  assert.equal(isMicSharedWithApps(next), true)
+  assert.deepEqual(original, before)
+})
+
+test('sharing never feeds the virtual microphone or system loopback back into itself', () => {
+  const virtualInputs = [
+    { id: 'cable-capture', name: 'CABLE Output (VB-Audio Virtual Cable)', channels: 2, isDefault: true, defaultSr: 48000 },
+    { id: 'faderry:system-audio-loopback', name: 'System Audio', channels: 2, isDefault: false, defaultSr: 48000 },
+  ]
+  const available = { ...devices, inputs: [...virtualInputs, { ...devices.inputs[0], isDefault: false }] }
+  const chosen = { ...selection, inputDeviceId: 'cable-capture', inputChannel: 1 }
+  const next = createMicSharingProject(demoProject(), available, chosen, true)
+  assert.equal(next.inputs[0].deviceId, 'mic')
+  assert.deepEqual(next.inputs[0].channels, [0])
+  assert.throws(() => createMicSharingProject(demoProject(), { ...devices, inputs: virtualInputs }, chosen, true), /physical microphone/i)
+})
+
+test('enabling sharing preserves the headphone level and mute choice of an active monitor', () => {
+  for (const mute of [false, true]) {
+    const monitor = createMicMonitorProject(demoProject(), devices, selection)
+    monitor.buses[0].mute = mute
+    monitor.buses[0].faderDb = -17
+    const next = createMicSharingProject(monitor, devices, selection, true)
+    assert.equal(next.buses[0].mute, mute)
+    assert.equal(next.buses[0].faderDb, -17)
+    assert.equal(next.buses[1].mute, false)
+  }
+})
+
+test('turning sharing off works without connected devices and keeps headphone monitoring', () => {
+  const shared = createMicSharingProject(demoProject(), devices, selection, true)
+  const before = structuredClone(shared)
+  const next = createMicSharingProject(shared, { backend: 'Null', inputs: [], outputs: [] }, selection, false)
+  assert.equal(isMicSharedWithApps(next), false)
+  assert.equal(isSingleMicMonitor(next), true)
+  assert.deepEqual(next.inputs[0].routes, [0])
+  assert.deepEqual(next.buses, shared.buses)
+  assert.equal(next.inputs[0].deviceId, shared.inputs[0].deviceId)
+  assert.deepEqual(shared, before)
+})
+
+test('missing virtual cable fails before changing the current project', () => {
+  const original = demoProject()
+  const before = structuredClone(original)
+  const available = { ...devices, outputs: devices.outputs.filter(device => device.id !== 'cable') }
+  assert.throws(() => createMicSharingProject(original, available, selection, true), /VB-CABLE/)
+  assert.deepEqual(original, before)
 })

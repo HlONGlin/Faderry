@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::{AudioBackend, AudioStream, DeviceInfo};
+use crate::live::LivePlayback;
+use crate::{AudioBackend, AudioStream, CaptureNotifier, DeviceInfo};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WasapiBackend;
@@ -51,10 +52,11 @@ impl AudioBackend for WasapiBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
+        notifier: Arc<CaptureNotifier>,
         mut sink: rtrb::Producer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         if dev == crate::SYSTEM_LOOPBACK_ID {
-            return open_system_loopback_capture(sr, chans, sink);
+            return open_system_loopback_capture(sr, chans, notifier, sink);
         }
         let device = find_device(dev, Direction::Input)?;
         let (config, selected) = make_config(&device, Direction::Input, sr, block, chans)?;
@@ -63,17 +65,14 @@ impl AudioBackend for WasapiBackend {
         let stream_failed = Arc::clone(&failed);
         let error = Arc::new(Mutex::new(None));
         let stream_error = Arc::clone(&error);
+        let callback_notifier = Arc::clone(&notifier);
+        let error_notifier = notifier;
         let stream = device
             .build_input_stream::<f32, _, _>(
                 config,
                 move |data, _| {
-                    for frame in data.chunks_exact(device_channels) {
-                        for channel in &selected {
-                            if let Some(sample) = frame.get(*channel) {
-                                let _ = sink.push(*sample);
-                            }
-                        }
-                    }
+                    crate::live::capture_packet(&mut sink, data, device_channels, &selected);
+                    callback_notifier.notify(data.len() / device_channels);
                 },
                 move |err| {
                     if is_recoverable(&err) {
@@ -83,6 +82,7 @@ impl AudioBackend for WasapiBackend {
                         *message = Some(format!("WASAPI microphone: {err}"));
                     }
                     stream_failed.store(true, Ordering::Release);
+                    error_notifier.wake();
                 },
                 Some(Duration::from_secs(5)),
             )
@@ -102,7 +102,8 @@ impl AudioBackend for WasapiBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
-        mut src: rtrb::Consumer<f32>,
+        notifier: Arc<CaptureNotifier>,
+        src: rtrb::Consumer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         let device = find_device(dev, Direction::Output)?;
         let (config, selected) = make_config(&device, Direction::Output, sr, block, chans)?;
@@ -111,18 +112,13 @@ impl AudioBackend for WasapiBackend {
         let stream_failed = Arc::clone(&failed);
         let error = Arc::new(Mutex::new(None));
         let stream_error = Arc::clone(&error);
+        let error_notifier = notifier;
+        let mut playback = LivePlayback::new(src, selected, device_channels, sr, block);
         let stream = device
             .build_output_stream::<f32, _, _>(
                 config,
                 move |data, _| {
-                    for frame in data.chunks_exact_mut(device_channels) {
-                        frame.fill(0.0);
-                        for channel in &selected {
-                            if let Some(sample) = frame.get_mut(*channel) {
-                                *sample = src.pop().unwrap_or(0.0);
-                            }
-                        }
-                    }
+                    playback.render(data);
                 },
                 move |err| {
                     if is_recoverable(&err) {
@@ -132,6 +128,7 @@ impl AudioBackend for WasapiBackend {
                         *message = Some(format!("WASAPI output: {err}"));
                     }
                     stream_failed.store(true, Ordering::Release);
+                    error_notifier.wake();
                 },
                 Some(Duration::from_secs(5)),
             )
@@ -149,6 +146,7 @@ impl AudioBackend for WasapiBackend {
 fn open_system_loopback_capture(
     sample_rate: u32,
     channels: &[u16],
+    notifier: Arc<CaptureNotifier>,
     sink: rtrb::Producer<f32>,
 ) -> anyhow::Result<Box<dyn AudioStream>> {
     ensure!(
@@ -174,14 +172,17 @@ fn open_system_loopback_capture(
     let worker_failed = Arc::clone(&failed);
     let error = Arc::new(Mutex::new(None));
     let worker_error = Arc::clone(&error);
+    let worker_notifier = Arc::clone(&notifier);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("faderry-system-loopback".to_owned())
         .spawn(move || {
+            let failure_notifier = Arc::clone(&worker_notifier);
             let result = run_system_loopback_capture(
                 sample_rate,
                 selected,
                 sink,
+                worker_notifier,
                 Arc::clone(&worker_running),
                 &ready_tx,
             );
@@ -193,6 +194,7 @@ fn open_system_loopback_capture(
                 }
                 worker_failed.store(true, Ordering::Release);
                 worker_running.store(false, Ordering::Release);
+                failure_notifier.wake();
             }
         })?;
 
@@ -220,6 +222,7 @@ fn run_system_loopback_capture(
     sample_rate: u32,
     selected: Vec<usize>,
     mut sink: rtrb::Producer<f32>,
+    notifier: Arc<CaptureNotifier>,
     running: Arc<AtomicBool>,
     ready: &SyncSender<Result<(), String>>,
 ) -> anyhow::Result<()> {
@@ -259,11 +262,16 @@ fn run_system_loopback_capture(
         match event.wait_for_event(20) {
             Ok(()) => {}
             Err(wasapi::WasapiError::EventTimeout) => {
-                for _ in 0..(sample_rate as usize / 50) {
+                let frames = sample_rate as usize / 50;
+                for _ in 0..frames {
+                    if sink.slots() < selected.len() {
+                        continue;
+                    }
                     for _ in &selected {
                         let _ = sink.push(0.0);
                     }
                 }
+                notifier.notify(frames);
                 continue;
             }
             Err(error) => return Err(anyhow!("waiting for loopback audio: {error}")),
@@ -277,6 +285,9 @@ fn run_system_loopback_capture(
             data.resize(packet_bytes, 0);
             let (frames_read, _) = capture.read_from_device(&mut data)?;
             for frame in data[..frames_read as usize * 8].chunks_exact(8) {
+                if sink.slots() < selected.len() {
+                    continue;
+                }
                 for channel in &selected {
                     let start = channel * 4;
                     let sample = f32::from_ne_bytes(
@@ -287,6 +298,7 @@ fn run_system_loopback_capture(
                     let _ = sink.push(if sample.is_finite() { sample } else { 0.0 });
                 }
             }
+            notifier.notify(frames_read as usize);
         }
     }
     client.stop_stream()?;

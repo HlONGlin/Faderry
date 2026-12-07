@@ -96,6 +96,7 @@ impl AudioBackend for FileBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
+        notifier: std::sync::Arc<crate::CaptureNotifier>,
         mut sink: rtrb::Producer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         validate_stream(sr, block, chans)?;
@@ -138,6 +139,7 @@ impl AudioBackend for FileBackend {
                     let _ = sink.push(samples[index]);
                 }
                 offset = end;
+                notifier.notify(block);
                 deadline += period;
                 let now = Instant::now();
                 if deadline > now {
@@ -147,6 +149,7 @@ impl AudioBackend for FileBackend {
                 }
             }
             running.store(false, Ordering::Release);
+            notifier.wake();
         })
         .context("starting file capture")?;
         Ok(Box::new(stream))
@@ -158,6 +161,7 @@ impl AudioBackend for FileBackend {
         sr: u32,
         block: usize,
         chans: &[u16],
+        _notifier: std::sync::Arc<crate::CaptureNotifier>,
         mut src: rtrb::Consumer<f32>,
     ) -> anyhow::Result<Box<dyn AudioStream>> {
         validate_stream(sr, block, chans)?;

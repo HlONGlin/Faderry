@@ -11,7 +11,7 @@ An open-source Windows mixer for boosting a microphone, monitoring it in headpho
 - Processed microphone sharing through externally installed VB-CABLE. Sharing sets the Windows default recording and communications device; disabling sharing or quitting normally restores the previous microphone.
 - Eight inputs, eight buses, an 8×8 route matrix, pan, mute, solo, phase, low-cut, 31-band EQ, bus delay, and limiting.
 - Driver-free system capture via WASAPI process loopback on Windows build 20348+. Original playback continues alongside the processed copy.
-- Default-project autosave approximately every two seconds, tray, mini mode, single-instance activation, login startup, and audio recovery attempts.
+- Default-project autosave approximately every two seconds, tray, mini mode, single-instance activation, login startup, asynchronous device discovery, and audio recovery attempts.
 - Local HTTP control at `127.0.0.1:8737`, the `fad` CLI, Chinese/English, and light/dark themes.
 
 ## Screenshots
@@ -40,7 +40,7 @@ Per-channel EQ with channel parameters and routing controls in the inspector.
 
 Download the Windows x64 installer or portable ZIP from [Releases](https://github.com/HlONGlin/Faderry/releases). Extract the portable version and run `Faderry.exe`. Microsoft Edge WebView2 Runtime is required.
 
-Select a real microphone and headphones, choose channels, and apply to start monitoring. Raise gain gradually. To share audio, install VB-CABLE from its official source using the app instructions, enable sharing, and apply again. Apps pinned to a physical microphone need to select the default device or `CABLE Output`.
+Select a real microphone and headphones, choose channels, and apply to start monitoring. Raise gain gradually. To share audio, install VB-CABLE using the app instructions, then enable "Use the boosted mic everywhere". Faderry selects available devices, connects the virtual cable, and sets the Windows default microphone in one step. Turning the switch off restores the previous microphone. Apps pinned to another device need to select "Default" or `CABLE Output`.
 
 Closing the window hides the app in the tray; choose `Quit` to exit. Autosave writes `%APPDATA%\Faderry\project.json`. Save As creates a separate `.fad` copy that autosave does not update.
 
@@ -57,7 +57,7 @@ corepack pnpm --dir apps/desktop tauri dev
 corepack pnpm --dir apps/desktop tauri build --bundles nsis
 ```
 
-See the [build guide](docs/BUILDING.md), [contribution guide](CONTRIBUTING.md), and [changelog](CHANGELOG.md). Current release: v0.1.0.
+See the [build guide](docs/BUILDING.md), [contribution guide](CONTRIBUTING.md), and [changelog](CHANGELOG.md). Current release: v0.2.0.
 
 ## Limitations and license
 

@@ -79,12 +79,20 @@ try {
   await command('Runtime.enable')
   await command('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
   await command('Page.addScriptToEvaluateOnNewDocument', { source: fixture.toString() + ';fixture();' })
+  await command('Page.navigate', { url: url + '?slow-startup=1' })
+  await waitFor("Boolean(document.querySelector('.microphone-workspace')) && window.__startupPending >= 3")
+  assert.equal(await evaluate("Boolean(document.querySelector('.boot'))"), false)
+  await evaluate("document.querySelector('.settings-anchor > button').click()")
+  await waitFor("Boolean(document.querySelector('.settings-menu'))")
+  assert.equal(await evaluate('window.__startupPending >= 3'), true)
+  await evaluate('window.__releaseStartup()')
+  await waitFor("window.__startupPending === 0 && document.querySelector('select[aria-label=\"麦克风设备\"] option[value=mic]')")
   await command('Page.navigate', { url })
   await waitFor("Boolean(document.querySelector('.microphone-workspace'))")
   assert.equal(await evaluate("document.querySelectorAll('.channel-strip').length"), 0)
   assert.equal(await evaluate("document.querySelector('select[aria-label=\"麦克风设备\"]').value"), '')
   assert.equal(await evaluate("document.querySelector('.microphone-monitor-button').disabled"), true)
-  await evaluate("document.querySelector('.microphone-quick-actions button').click()")
+  await evaluate("document.querySelector('.microphone-quick-actions button:nth-child(2)').click()")
   await waitFor('window.__project.inputs[0].gainDb === 3')
   await evaluate("document.querySelector('select[aria-label=\"麦克风设备\"]').value = 'mic'; document.querySelector('select[aria-label=\"麦克风设备\"]').dispatchEvent(new Event('change', {bubbles:true}))")
   await evaluate("document.querySelector('select[aria-label=\"监听耳机 / 输出设备\"]').value = 'phones'; document.querySelector('select[aria-label=\"监听耳机 / 输出设备\"]').dispatchEvent(new Event('change', {bubbles:true}))")
@@ -149,8 +157,46 @@ try {
   await waitFor('window.__project.routes.some(route => route.on)')
   await evaluate("document.querySelector('button[title=\"切换语言\"]').click()")
   await waitFor("document.querySelector('h1').textContent.includes('Turn up')")
+
+  // Undoing an ordinary second-bus mix must not change the Windows microphone.
+  await evaluate('window.__project.routes = [...window.__project.routes.filter(route => route.input !== 0 || route.bus !== 1), { input: 0, bus: 1, on: true }]')
+  await waitFor("document.querySelector('.app-sharing-toggle input').checked")
+  const sharingCallsBeforeUndo = await evaluate("window.__calls.filter(call => call.command === 'set_microphone_sharing').length")
+  await evaluate("document.querySelector('.microphone-quick-actions button:nth-child(2)').click()")
+  await waitFor('window.__project.inputs[0].gainDb === 6')
+  await evaluate("document.querySelector('.microphone-actions button').click()")
+  await waitFor('window.__project.inputs[0].gainDb === 3')
+  assert.equal(await evaluate("window.__calls.filter(call => call.command === 'set_microphone_sharing').length"), sharingCallsBeforeUndo)
+
+  // A fresh project needs only the sharing switch, without selecting devices or Apply.
+  await evaluate("localStorage.setItem('faderry-locale', 'zh')")
+  await command('Page.reload')
+  await waitFor("Boolean(document.querySelector('.app-sharing-toggle input'))")
+  await evaluate("document.querySelector('.app-sharing-toggle input').click()")
+  await waitFor("window.__sharing.active && document.querySelector('.app-sharing-live')")
+  assert.equal(await evaluate('window.__project.inputs[0].deviceId'), 'mic')
+  assert.equal(await evaluate('window.__project.buses[0].mute'), true)
+  assert.equal(await evaluate('window.__project.buses[1].deviceId'), 'cable')
+  assert.equal(await evaluate("document.querySelector('.app-sharing-toggle input').checked"), true)
+  assert.equal(await evaluate("document.querySelectorAll('.app-sharing [role=meter]').length"), 1)
+  assert.deepEqual(await evaluate('window.__project.routes.filter(route => route.on)'), [
+    { input: 0, bus: 0, on: true }, { input: 0, bus: 1, on: true },
+  ])
+  await evaluate("document.querySelector('.app-sharing-toggle input').click()")
+  await waitFor("!window.__sharing.autoStart && !document.querySelector('.app-sharing-toggle input').checked")
+  assert.equal(await evaluate('window.__sharing.defaultInputName'), '测试麦克风')
+  assert.equal(await evaluate('window.__project.routes.some(route => route.on && route.bus === 1)'), false)
+  await evaluate("window.__failSharing = true; document.querySelector('.app-sharing-toggle input').click()")
+  await waitFor("Boolean(document.querySelector('.app-sharing [role=alert]')) && !document.querySelector('.app-sharing-toggle input').disabled")
+  assert.equal(await evaluate("document.querySelector('.app-sharing-toggle input').checked"), false)
+  assert.equal(await evaluate('window.__sharing.autoStart'), false)
+  await evaluate("window.__failSharing = false; document.querySelector('.app-sharing-toggle input').click()")
+  await waitFor('window.__sharing.active')
+  await evaluate("document.querySelector('.microphone-actions button').click()")
+  await waitFor('!window.__sharing.autoStart')
+  assert.equal(await evaluate('window.__sharing.defaultInputName'), '测试麦克风')
   assert.deepEqual(runtimeErrors, [])
-  console.log('PASS: device placeholders, deferred apply, +3 dB, one route, mute, stop, undo, save, advanced mixer, locale, error recovery, 1080px layout, mini 520/420px, no runtime errors')
+  console.log('PASS: page and settings open while device/status reads are pending, device placeholders, deferred apply, +3 dB, one route, mute, stop, undo, save, advanced mixer, locale, error recovery, one-click sharing, sharing rollback and undo, 1080px layout, mini 520/420px, no runtime errors')
   console.log('Screenshots: ' + artifacts)
 } finally {
   socket?.close()
@@ -159,10 +205,15 @@ try {
 }
 
 function fixture() {
+  window.__startupPending = 0
+  const slowStartup = new URLSearchParams(location.search).has('slow-startup')
+  const startupGate = slowStartup ? new Promise(done => { window.__releaseStartup = done }) : Promise.resolve()
   const eq = () => ({ bands: Array(31).fill(0) })
   window.__calls = []
   window.__meterSeq = 1
   window.__failRestore = false
+  window.__failSharing = false
+  window.__sharing = { available: true, active: false, autoStart: false, cableName: 'CABLE Input', defaultInputName: '测试麦克风' }
   window.__project = {
     schema: 1, sampleRate: 48000, blockFrames: 128, control: { httpPort: 8737 },
     inputs: Array.from({ length: 8 }, (_, index) => ({
@@ -171,7 +222,7 @@ function fixture() {
     })),
     buses: Array.from({ length: 8 }, (_, index) => ({
       id: 'bus' + (index + 1), name: index ? 'Bus ' + (index + 1) : 'Program', deviceId: 'null-output',
-      channels: [0, 1], delayMs: 0, faderDb: -12, eq: eq(), limiter: { on: true, ceilingDbtp: -1 },
+        channels: [0, 1], delayMs: 0, faderDb: -12, mute: false, eq: eq(), limiter: { on: true, ceilingDbtp: -1 },
     })),
     routes: Array.from({ length: 8 }, (_, index) => ({ input: index, bus: 0, on: true })),
   }
@@ -180,12 +231,29 @@ function fixture() {
     transformCallback: () => 1, unregisterCallback: () => {},
     invoke: async (command, args) => {
       window.__calls.push({ command, args: args ? clone(args) : {} })
+      if (slowStartup && ['get_audio_devices', 'get_system_audio_status', 'get_microphone_sharing_status'].includes(command)) {
+        window.__startupPending += 1
+        await startupGate
+        window.__startupPending -= 1
+      }
       const project = window.__project
       if (command === 'get_project') return clone(project)
       if (command === 'get_audio_devices') return {
         backend: 'WASAPI shared',
         inputs: [{ id: 'mic', name: '测试麦克风', channels: 1, defaultSr: 48000, isDefault: true }],
-        outputs: [{ id: 'phones', name: '测试耳机', channels: 2, defaultSr: 48000, isDefault: true }],
+        outputs: [
+          { id: 'phones', name: '测试耳机', channels: 2, defaultSr: 48000, isDefault: true },
+          { id: 'cable', name: 'CABLE Input (VB-Audio Virtual Cable)', channels: 2, defaultSr: 48000, isDefault: false },
+        ],
+      }
+      if (command === 'get_system_audio_status') return { available: false, active: false, autoStart: false, sourceName: null, outputName: null }
+      if (command === 'get_microphone_sharing_status') return clone(window.__sharing)
+      if (command === 'set_microphone_sharing') {
+        await new Promise(done => setTimeout(done, 150))
+        if (window.__failSharing) throw new Error('Simulated microphone sharing error')
+        window.__project = clone(args.project)
+        window.__sharing = { ...window.__sharing, autoStart: args.enabled, active: args.enabled, defaultInputName: args.enabled ? 'CABLE Output' : '测试麦克风' }
+        return clone(window.__sharing)
       }
       if (command === 'get_engine_status') return { running: true, backend: project.inputs[0].deviceId === 'mic' ? 'WASAPI shared' : 'Null (fallback)', inputDevice: '测试麦克风', outputDevice: '测试耳机', error: null }
       if (command === 'get_meters') return { seq: window.__meterSeq, cpu_pct: 4, xruns: 0, inputs: Array.from({ length: 8 }, (_, index) => ({ peak_db: !index && !project.inputs[0].mute ? -18 : -120, hold_db: -14 })), buses: Array.from({ length: 8 }, (_, index) => ({ peak_db: !index && project.routes.some(route => route.on) ? -24 : -120, hold_db: -20, lufs_s: -30, gr_db: 0 })) }
