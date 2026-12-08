@@ -104,25 +104,31 @@ impl Biquad {
 pub struct GraphicEq31 {
     bands: [Biquad; 31],
     gains_db: [f32; 31],
+    active_bands: [u8; 31],
+    active_count: usize,
     sample_rate: f32,
 }
 
 impl GraphicEq31 {
     pub fn new(sample_rate: f32) -> Self {
-        let mut eq = Self {
+        Self {
             bands: [Biquad::identity(); 31],
             gains_db: [0.0; 31],
+            active_bands: [0; 31],
+            active_count: 0,
             sample_rate,
-        };
-        eq.rebuild();
-        eq
+        }
     }
 
     pub fn set_band(&mut self, band: usize, gain_db: f32) {
         if let Some(gain) = self.gains_db.get_mut(band) {
             *gain = gain_db.clamp(-15.0, 15.0);
-            self.bands[band] =
-                Biquad::peaking(self.sample_rate, EQ31_FREQUENCIES[band], *gain, 1.4);
+            self.bands[band] = if *gain == 0.0 {
+                Biquad::identity()
+            } else {
+                Biquad::peaking(self.sample_rate, EQ31_FREQUENCIES[band], *gain, 1.4)
+            };
+            self.rebuild_active_bands();
         }
     }
 
@@ -131,8 +137,14 @@ impl GraphicEq31 {
     }
 
     pub fn process_sample(&mut self, mut input: f32) -> f32 {
-        for band in &mut self.bands {
-            input = band.process_sample(input);
+        if self.active_count == self.bands.len() {
+            for band in &mut self.bands {
+                input = band.process_sample(input);
+            }
+            return input;
+        }
+        for active in 0..self.active_count {
+            input = self.bands[usize::from(self.active_bands[active])].process_sample(input);
         }
         input
     }
@@ -143,10 +155,13 @@ impl GraphicEq31 {
         }
     }
 
-    fn rebuild(&mut self) {
+    fn rebuild_active_bands(&mut self) {
+        self.active_count = 0;
         for (index, gain) in self.gains_db.iter().copied().enumerate() {
-            self.bands[index] =
-                Biquad::peaking(self.sample_rate, EQ31_FREQUENCIES[index], gain, 1.4);
+            if gain != 0.0 {
+                self.active_bands[self.active_count] = index as u8;
+                self.active_count += 1;
+            }
         }
     }
 }
@@ -195,19 +210,54 @@ impl DelayLine {
     }
 
     pub fn process_sample(&mut self, input: f32) -> f32 {
-        self.buffer[self.cursor] = input;
-        let read = (self.cursor + self.buffer.len() - self.delay) % self.buffer.len();
-        let output = self.buffer[read];
-        self.cursor = (self.cursor + 1) % self.buffer.len();
-        output
+        self.process_sample_pair(input, self.delay).0
+    }
+
+    /// Writes each input sample once and reads it at the configured delay and
+    /// a second tap. This lets delay changes crossfade without cloning history.
+    pub fn process_sample_pair(&mut self, input: f32, second_delay: usize) -> (f32, f32) {
+        let len = self.buffer.len();
+        let cursor = self.cursor;
+        self.buffer[cursor] = input;
+        let first = self.buffer[delayed_index(cursor, len, self.delay)];
+        let second = self.buffer[delayed_index(cursor, len, second_delay.min(len - 1))];
+        self.cursor += 1;
+        if self.cursor == len {
+            self.cursor = 0;
+        }
+        (first, second)
     }
 }
 
-#[derive(Clone, Debug)]
+fn delayed_index(cursor: usize, len: usize, delay: usize) -> usize {
+    if delay <= cursor {
+        cursor - delay
+    } else {
+        len - (delay - cursor)
+    }
+}
+
+#[derive(Debug)]
 pub struct Limiter {
     ceiling: f32,
     lookahead: Vec<f32>,
     cursor: usize,
+}
+
+impl Clone for Limiter {
+    fn clone(&self) -> Self {
+        Self {
+            ceiling: self.ceiling,
+            lookahead: self.lookahead.clone(),
+            cursor: self.cursor,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.ceiling = source.ceiling;
+        self.lookahead.clone_from(&source.lookahead);
+        self.cursor = source.cursor;
+    }
 }
 
 impl Limiter {
@@ -226,7 +276,10 @@ impl Limiter {
     pub fn process_sample(&mut self, input: f32) -> f32 {
         let output = self.lookahead[self.cursor];
         self.lookahead[self.cursor] = input;
-        self.cursor = (self.cursor + 1) % self.lookahead.len();
+        self.cursor += 1;
+        if self.cursor == self.lookahead.len() {
+            self.cursor = 0;
+        }
         output.clamp(-self.ceiling, self.ceiling)
     }
 }
@@ -251,6 +304,44 @@ impl PeakRms {
         Self {
             peak,
             rms: (energy / samples.len() as f32).sqrt(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unity_eq_bypasses_all_filters_and_active_bands_keep_their_order() {
+        let mut eq = GraphicEq31::new(48_000.0);
+        for index in 0..256 {
+            let sample = (index as f32 * 0.17).sin();
+            assert_eq!(eq.process_sample(sample), sample);
+        }
+
+        eq.set_band(27, 4.0);
+        eq.set_band(3, -2.0);
+        assert_eq!(&eq.active_bands[..eq.active_count], &[3, 27]);
+        eq.set_band(3, 0.0);
+        assert_eq!(&eq.active_bands[..eq.active_count], &[27]);
+    }
+
+    #[test]
+    fn paired_delay_reads_match_two_independent_lines_across_wraps() {
+        let mut shared = DelayLine::new(5, 1);
+        let mut first = DelayLine::new(5, 1);
+        let mut second = DelayLine::new(5, 4);
+
+        for sample in (0..64).map(|value| value as f32 * 0.25 - 4.0) {
+            let (shared_first, shared_second) = shared.process_sample_pair(sample, 4);
+            assert_eq!(shared_first, first.process_sample(sample));
+            assert_eq!(shared_second, second.process_sample(sample));
+        }
+
+        shared.set_delay_samples(4);
+        for sample in (64..96).map(|value| value as f32 * -0.125) {
+            assert_eq!(shared.process_sample(sample), second.process_sample(sample));
         }
     }
 }

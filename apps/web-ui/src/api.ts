@@ -4,6 +4,15 @@ import type { DeviceLists, EngineStatus, MeterFrame, Project } from './types'
 
 export const isTauri = '__TAURI_INTERNALS__' in window
 
+export async function getWindowVisibility(): Promise<boolean> {
+  if (!isTauri) return true
+  const [visible, minimized] = await Promise.all([
+    invoke<boolean>('plugin:window|is_visible', { label: 'main' }),
+    invoke<boolean>('plugin:window|is_minimized', { label: 'main' }),
+  ])
+  return visible !== false && minimized !== true
+}
+
 export type SystemAudioStatus = {
   available: boolean; active: boolean; autoStart: boolean
   sourceName: string | null; outputName: string | null

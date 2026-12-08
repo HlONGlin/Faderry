@@ -244,18 +244,20 @@ impl AppState {
         if system_active {
             return Ok(());
         }
-        let project = self
+        let current = self
             .project
             .lock()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?
-            .clone();
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        persist_microphone_project_if_active(self, &current);
         let mut last_saved = self
             .last_saved
             .lock()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        if last_saved.as_ref() == Some(&project) {
+        if last_saved.as_ref() == Some(&*current) {
             return Ok(());
         }
+        let project = current.clone();
+        drop(current);
         save_to_path(&default_project_path(), &project)?;
         *last_saved = Some(project);
         Ok(())
@@ -788,6 +790,8 @@ async fn get_audio_devices(app: AppHandle, refresh: Option<bool>) -> Result<Devi
         app.state::<AppState>()
             .devices
             .get(refresh.unwrap_or(false))
+            .as_ref()
+            .clone()
     })
     .await
     .map_err(|error| error.to_string())
@@ -1352,9 +1356,13 @@ fn replace_project(
 
 fn persist_microphone_project_if_active(state: &AppState, project: &Project) {
     if let Ok(mut preferences) = state.microphone_sharing.lock() {
-        if preferences.auto_start {
+        if preferences.auto_start && preferences.shared_project.as_ref() != Some(project) {
+            let previous = preferences.shared_project.take();
             preferences.shared_project = Some(project.clone());
-            let _ = save_microphone_sharing_preferences(&preferences);
+            if let Err(error) = save_microphone_sharing_preferences(&preferences) {
+                preferences.shared_project = previous;
+                eprintln!("microphone sharing autosave failed: {error}");
+            }
         }
     }
 }
@@ -1370,7 +1378,8 @@ fn apply(state: State<'_, AppState>, command: Cmd) -> Result<(), String> {
         .send(command)
         .map_err(|error| error.to_string())?;
     *project = next;
-    persist_microphone_project_if_active(&state, &project);
+    // The maintenance loop saves the latest shared project once per cycle,
+    // rather than rewriting the configuration for every slider event.
     Ok(())
 }
 
@@ -2092,6 +2101,7 @@ pub fn run() {
                 if !launched_at_login {
                     let _ = window.show();
                     let _ = window.set_focus();
+                    let _ = window.emit("faderry-window-visibility", true);
                 }
             }
             let show = MenuItem::with_id(app, "show", "Show Faderry", true, None::<&str>)?;
@@ -2124,6 +2134,11 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                let _ = window.emit("faderry-window-visibility", false);
+            } else if matches!(event, WindowEvent::Resized(_)) {
+                let visible =
+                    window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+                let _ = window.emit("faderry-window-visibility", visible);
             }
         })
         .build(tauri::generate_context!())
@@ -2170,6 +2185,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = window.emit("faderry-window-visibility", true);
         let _ = window.emit("faderry-window-shown", ());
     }
 }

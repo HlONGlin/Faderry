@@ -21,6 +21,14 @@ impl AudioBackend for WasapiBackend {
     }
 
     fn list_inputs(&self) -> anyhow::Result<Vec<DeviceInfo>> {
+        self.list_devices().map(|(inputs, _)| inputs)
+    }
+
+    fn list_outputs(&self) -> anyhow::Result<Vec<DeviceInfo>> {
+        list_devices(Direction::Output)
+    }
+
+    fn list_devices(&self) -> anyhow::Result<(Vec<DeviceInfo>, Vec<DeviceInfo>)> {
         let mut inputs = list_devices(Direction::Input)?;
         let outputs = list_devices(Direction::Output)?;
         if let Some(output) = outputs
@@ -39,11 +47,7 @@ impl AudioBackend for WasapiBackend {
                 },
             );
         }
-        Ok(inputs)
-    }
-
-    fn list_outputs(&self) -> anyhow::Result<Vec<DeviceInfo>> {
-        list_devices(Direction::Output)
+        Ok((inputs, outputs))
     }
 
     fn open_capture(

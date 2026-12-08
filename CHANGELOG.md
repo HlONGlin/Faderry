@@ -1,3 +1,11 @@
+## [0.2.1] - 2026-12-08
+
+- 窗口隐藏时暂停界面轮询，恢复显示后立即刷新；电平独立更新，减少整页重绘和后台唤醒。
+- 设备扫描缓存由 2 秒延长至 10 秒，状态读取复用共享快照，WASAPI 输入输出列表合并扫描。
+- 音频处理按 128 帧成块读写，优化增益渐变、平直 EQ、延迟淡化和限幅器内存复用。
+- 保留现有路由、共享麦克风、系统回环、高级混音、保存、撤销和 HTTP 控制功能。
+- 增加性能记录和跨缓冲区、多声道、轮询与状态比较测试。
+
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # 更新日志
 
@@ -40,3 +48,4 @@
 
 [0.1.0]: https://github.com/HlONGlin/Faderry/releases/tag/v0.1.0
 [0.2.0]: https://github.com/HlONGlin/Faderry/releases/tag/v0.2.0
+[0.2.1]: https://github.com/HlONGlin/Faderry/releases/tag/v0.2.1

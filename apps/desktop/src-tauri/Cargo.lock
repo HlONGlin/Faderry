@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "faderry-audio-io"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "faderry-control"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "faderry-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "faderry-audio-io",
@@ -1170,11 +1170,11 @@ dependencies = [
 
 [[package]]
 name = "faderry-dsp"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "faderry-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "faderry-audio-io",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "faderry-graph"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "faderry-ipc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "faderry-graph",
  "rtrb",

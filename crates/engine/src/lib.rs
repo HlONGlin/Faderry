@@ -58,8 +58,8 @@ impl AudioEngine {
 
     pub fn list_devices() -> DeviceLists {
         let backend = PlatformBackend;
-        match (backend.list_inputs(), backend.list_outputs()) {
-            (Ok(inputs), Ok(outputs)) => DeviceLists {
+        match backend.list_devices() {
+            Ok((inputs, outputs)) => DeviceLists {
                 inputs,
                 outputs,
                 backend: backend.name().to_owned(),
@@ -138,8 +138,7 @@ impl AudioEngine {
             "select an input and program output device to enable live audio"
         );
         let backend = PlatformBackend;
-        let inputs = backend.list_inputs()?;
-        let outputs = backend.list_outputs()?;
+        let (inputs, outputs) = backend.list_devices()?;
         let input = inputs
             .iter()
             .find(|device| device.id == project.inputs[0].device_id && device.id != "null-input")
@@ -175,6 +174,7 @@ impl AudioEngine {
             &output.id,
             sample_rate,
             capture_channels,
+            &outputs,
             EngineStatus {
                 running: true,
                 backend: backend.name().to_owned(),
@@ -199,6 +199,7 @@ impl AudioEngine {
             "null-output",
             48_000,
             capture_channels,
+            &backend.list_outputs().unwrap_or_default(),
             EngineStatus {
                 running: true,
                 backend: if error.is_some() {
@@ -215,6 +216,7 @@ impl AudioEngine {
         .unwrap_or_else(|error| Self::idle(error.to_string()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_streams<B: AudioBackend + ?Sized>(
         project: Project,
         backend: &B,
@@ -222,6 +224,7 @@ impl AudioEngine {
         output_id: &str,
         sample_rate: u32,
         capture_channels: Vec<u16>,
+        outputs: &[faderry_audio_io::DeviceInfo],
         status: EngineStatus,
     ) -> anyhow::Result<Self> {
         let (command_tx, command_rx) = rtrb::RingBuffer::new(256);
@@ -230,7 +233,6 @@ impl AudioEngine {
         // backlog without restricting the packet sizes a driver can deliver.
         let queue_frames = BLOCK * 64;
         let notifier = std::sync::Arc::new(CaptureNotifier::default());
-        let outputs = backend.list_outputs()?;
         let mut playback_streams = Vec::with_capacity(BUSES);
         let mut playback_producers = Vec::with_capacity(BUSES);
         let mut playback_channels = Vec::with_capacity(BUSES);
@@ -394,6 +396,7 @@ fn process_loop(
     let mut interval_started = Instant::now();
     let block_samples = BLOCK * input_channels;
     let mut block = [[0.0_f32; INPUTS]; BLOCK];
+    let mut playback_block = [[0.0_f32; BLOCK * 2]; BUSES];
     let mut last_capture = Instant::now();
     while running.load(Ordering::Acquire)
         && capture_stream.is_running()
@@ -422,11 +425,22 @@ fn process_loop(
         while let Ok(command) = commands.pop() {
             apply_command(&mut processor, command, sample_rate);
         }
-        for samples in block.iter_mut() {
-            samples.fill(0.0);
-            for sample in samples.iter_mut().take(input_channels) {
-                *sample = capture.pop().unwrap_or(0.0);
+        // Publish/consume a block per queue instead of synchronizing queue
+        // cursors for every individual sample.
+        if let Ok(chunk) = capture.read_chunk(block_samples) {
+            let (first, second) = chunk.as_slices();
+            let mut captured = first.iter().chain(second).copied();
+            for samples in &mut block {
+                samples.fill(0.0);
+                for sample in samples.iter_mut().take(input_channels) {
+                    *sample = captured.next().unwrap_or(0.0);
+                }
             }
+            chunk.commit_all();
+        } else {
+            continue;
+        }
+        for (sample_index, samples) in block.iter().enumerate() {
             let (bus_outputs, input_levels, bus_levels, reductions) =
                 processor.process_frame(samples);
             for input in 0..INPUTS {
@@ -439,17 +453,15 @@ fn process_loop(
                 bus_reduction[bus] = bus_reduction[bus].max(reductions[bus]);
             }
             for bus in 0..playback.len() {
-                let Some(queue) = playback[bus].as_mut() else {
+                if playback[bus].is_none() {
                     continue;
-                };
+                }
                 let [left, right] = bus_outputs[bus];
-                let pushed = if playback_channels[bus] == 1 {
-                    queue.push((left + right) * 0.5).is_ok()
+                if playback_channels[bus] == 1 {
+                    playback_block[bus][sample_index] = (left + right) * 0.5;
                 } else {
-                    queue.push_entire_slice(&[left, right]).is_ok()
-                };
-                if !pushed {
-                    xruns = xruns.saturating_add(1);
+                    playback_block[bus][sample_index * 2] = left;
+                    playback_block[bus][sample_index * 2 + 1] = right;
                 }
             }
             frames_since_meter += 1;
@@ -503,6 +515,15 @@ fn process_loop(
                 interval_started = Instant::now();
             }
         }
+        for (bus, queue) in playback.iter_mut().enumerate() {
+            let Some(queue) = queue else { continue };
+            let channels = playback_channels[bus];
+            let writable_frames = BLOCK.min(queue.slots() / channels);
+            if writable_frames > 0 {
+                let _ = queue.push_entire_slice(&playback_block[bus][..writable_frames * channels]);
+            }
+            xruns = xruns.saturating_add((BLOCK - writable_frames) as u64);
+        }
     }
     let error = capture_stream
         .error()
@@ -515,7 +536,7 @@ fn process_loop(
 
 struct Processor {
     project: Project,
-    input_gain_db: [LinearRamp; INPUTS],
+    input_gain_db: [DbGainRamp; INPUTS],
     input_pan: [LinearRamp; INPUTS],
     input_gate: [LinearRamp; INPUTS],
     input_phase: [LinearRamp; INPUTS],
@@ -523,7 +544,7 @@ struct Processor {
     route_gain: [[LinearRamp; BUSES]; INPUTS],
     input_eq: [EqFade; INPUTS],
     low_cut: [LowCutFade; INPUTS],
-    bus_fader_db: [LinearRamp; BUSES],
+    bus_fader_db: [DbGainRamp; BUSES],
     bus_gate: [LinearRamp; BUSES],
     bus_eq: [[EqFade; 2]; BUSES],
     delay: [[DelayFade; 2]; BUSES],
@@ -541,7 +562,7 @@ impl Processor {
         let ramp_samples = (sample_rate as usize / 100).max(1);
         let has_solo = project.inputs.iter().any(|input| input.solo);
         let input_gain_db =
-            std::array::from_fn(|index| LinearRamp::new(project.inputs[index].gain_db));
+            std::array::from_fn(|index| DbGainRamp::new(project.inputs[index].gain_db));
         let input_pan = std::array::from_fn(|index| LinearRamp::new(project.inputs[index].pan));
         let input_gate = std::array::from_fn(|index| {
             let input = &project.inputs[index];
@@ -577,7 +598,7 @@ impl Processor {
             LowCutFade::new(rate, cut.hz, cut.slope)
         });
         let bus_fader_db =
-            std::array::from_fn(|index| LinearRamp::new(project.buses[index].fader_db));
+            std::array::from_fn(|index| DbGainRamp::new(project.buses[index].fader_db));
         let bus_gate = std::array::from_fn(|index| {
             LinearRamp::new(if project.buses[index].mute { 0.0 } else { 1.0 })
         });
@@ -628,13 +649,13 @@ impl Processor {
         for input_index in 0..INPUTS {
             let gate = self.input_gate[input_index].next();
             let phase = self.input_phase[input_index].next();
-            let gain_db = self.input_gain_db[input_index].next();
+            let gain = self.input_gain_db[input_index].next();
             let pan = self.input_pan[input_index].next().clamp(-1.0, 1.0);
             let _ = self.pfl_mix[input_index].next();
             let mut value = samples[input_index] * gate * phase;
             value = self.low_cut[input_index].process_sample(value);
             value = self.input_eq[input_index].process_sample(value);
-            value *= db_to_gain(gain_db);
+            value *= gain;
             input_levels[input_index] = value.abs();
             let left = value * (1.0 - pan) * 0.5;
             let right = value * (1.0 + pan) * 0.5;
@@ -645,7 +666,7 @@ impl Processor {
             }
         }
         for bus_index in 0..BUSES {
-            let fader_db = self.bus_fader_db[bus_index].next();
+            let fader_gain = self.bus_fader_db[bus_index].next();
             let gate = self.bus_gate[bus_index].next();
             for channel in 0..2 {
                 let mut value =
@@ -653,7 +674,7 @@ impl Processor {
                 value = self.bus_eq[bus_index][channel].process_sample(value);
                 let (limited, reduction) = self.limiter[bus_index][channel].process_sample(value);
                 bus_reduction[bus_index] = bus_reduction[bus_index].max(reduction);
-                value = limited * db_to_gain(fader_db) * gate;
+                value = limited * fader_gain * gate;
                 buses[bus_index][channel] = value;
                 bus_levels[bus_index] = bus_levels[bus_index].max(value.abs());
             }
@@ -820,6 +841,63 @@ fn apply_command(processor: &mut Processor, command: Cmd, sample_rate: u32) {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct DbGainRamp {
+    current_db: f32,
+    target_db: f32,
+    db_step: f32,
+    current_gain: f32,
+    target_gain: f32,
+    gain_ratio: f32,
+    remaining: usize,
+}
+
+impl DbGainRamp {
+    fn new(value_db: f32) -> Self {
+        let gain = db_to_gain(value_db);
+        Self {
+            current_db: value_db,
+            target_db: value_db,
+            db_step: 0.0,
+            current_gain: gain,
+            target_gain: gain,
+            gain_ratio: 1.0,
+            remaining: 0,
+        }
+    }
+
+    fn set_target(&mut self, target_db: f32, samples: usize) {
+        // Re-anchor when a new gesture interrupts a ramp so multiplication
+        // roundoff cannot accumulate across repeated control updates.
+        self.current_gain = db_to_gain(self.current_db);
+        self.target_db = target_db;
+        self.target_gain = db_to_gain(target_db);
+        self.remaining = samples;
+        if samples == 0 {
+            self.current_db = target_db;
+            self.current_gain = self.target_gain;
+            self.db_step = 0.0;
+            self.gain_ratio = 1.0;
+        } else {
+            self.db_step = (target_db - self.current_db) / samples as f32;
+            self.gain_ratio = db_to_gain(self.db_step);
+        }
+    }
+
+    fn next(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.current_db += self.db_step;
+            self.current_gain *= self.gain_ratio;
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.current_db = self.target_db;
+                self.current_gain = self.target_gain;
+            }
+        }
+        self.current_gain
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct LinearRamp {
     current: f32,
     target: f32,
@@ -884,7 +962,12 @@ impl EqFade {
     }
 
     fn set_band(&mut self, band: usize, gain: f32, samples: usize) {
-        self.next = self.active.clone();
+        if !self.fading {
+            self.next.clone_from(&self.active);
+        }
+        if self.next.gains_db().get(band) == Some(&gain) {
+            return;
+        }
         self.next.set_band(band, gain);
         self.mix = LinearRamp::new(0.0);
         self.mix.set_target(1.0, samples);
@@ -948,7 +1031,9 @@ impl LowCutFade {
 
 struct DelayFade {
     active: DelayLine,
-    next: DelayLine,
+    active_delay: usize,
+    next_delay: usize,
+    max_delay_samples: usize,
     mix: LinearRamp,
     fading: bool,
 }
@@ -957,7 +1042,9 @@ impl DelayFade {
     fn new(max_delay_samples: usize, delay_samples: usize) -> Self {
         let active = DelayLine::new(max_delay_samples, delay_samples);
         Self {
-            next: active.clone(),
+            active_delay: delay_samples.min(max_delay_samples),
+            next_delay: delay_samples.min(max_delay_samples),
+            max_delay_samples,
             active,
             mix: LinearRamp::new(1.0),
             fading: false,
@@ -965,8 +1052,16 @@ impl DelayFade {
     }
 
     fn set_delay_samples(&mut self, delay_samples: usize, samples: usize) {
-        self.next = self.active.clone();
-        self.next.set_delay_samples(delay_samples);
+        let delay_samples = delay_samples.min(self.max_delay_samples);
+        let current_target = if self.fading {
+            self.next_delay
+        } else {
+            self.active_delay
+        };
+        if delay_samples == current_target {
+            return;
+        }
+        self.next_delay = delay_samples;
         self.mix = LinearRamp::new(0.0);
         self.mix.set_target(1.0, samples);
         self.fading = true;
@@ -976,11 +1071,11 @@ impl DelayFade {
         if !self.fading {
             return self.active.process_sample(input);
         }
-        let old = self.active.process_sample(input);
-        let new = self.next.process_sample(input);
+        let (old, new) = self.active.process_sample_pair(input, self.next_delay);
         let mix = self.mix.next();
         if self.mix.remaining == 0 {
-            std::mem::swap(&mut self.active, &mut self.next);
+            self.active.set_delay_samples(self.next_delay);
+            self.active_delay = self.next_delay;
             self.fading = false;
         }
         old * (1.0 - mix) + new * mix
@@ -1008,7 +1103,7 @@ impl LimiterFade {
     }
 
     fn set_ceiling_db(&mut self, ceiling_db: f32, samples: usize) {
-        self.next = self.active.clone();
+        self.next.clone_from(&self.active);
         self.next.set_ceiling_db(ceiling_db);
         self.mix = LinearRamp::new(0.0);
         self.mix.set_target(1.0, samples);
@@ -1091,6 +1186,74 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     #[test]
+    fn db_gain_ramp_tracks_the_existing_db_interpolation() {
+        for (start, target) in [(-24.0, 30.0), (12.0, -24.0), (0.0, 18.0)] {
+            let mut optimized = DbGainRamp::new(start);
+            let mut reference = LinearRamp::new(start);
+            optimized.set_target(target, 480);
+            reference.set_target(target, 480);
+            for _ in 0..480 {
+                let actual = optimized.next();
+                let expected = db_to_gain(reference.next());
+                assert!((actual - expected).abs() <= expected.abs() * 0.000_02 + 1.0e-7);
+            }
+            assert_eq!(optimized.next(), db_to_gain(target));
+        }
+    }
+
+    #[test]
+    fn delay_changes_match_two_history_buffers_even_when_interrupted() {
+        let mut optimized = DelayFade::new(100, 0);
+        let mut active = DelayLine::new(100, 0);
+        let mut next = active.clone();
+        let mut mix = LinearRamp::new(1.0);
+        let mut fading = false;
+        for sample_index in 0..2000 {
+            if [40, 53, 90, 170, 400].contains(&sample_index) {
+                let delay = (sample_index * 7) % 101;
+                optimized.set_delay_samples(delay, 32);
+                next = active.clone();
+                next.set_delay_samples(delay);
+                mix = LinearRamp::new(0.0);
+                mix.set_target(1.0, 32);
+                fading = true;
+            }
+            let input = (sample_index as f32 * 0.123).sin();
+            let expected = if fading {
+                let old = active.process_sample(input);
+                let new = next.process_sample(input);
+                let blend = mix.next();
+                if mix.remaining == 0 {
+                    std::mem::swap(&mut active, &mut next);
+                    fading = false;
+                }
+                old * (1.0 - blend) + new * blend
+            } else {
+                active.process_sample(input)
+            };
+            assert_eq!(optimized.process_sample(input), expected);
+        }
+    }
+
+    #[test]
+    fn batched_eq_changes_keep_all_requested_bands() {
+        let mut eq = EqFade::new(48_000.0, &[0.0; 31]);
+        eq.set_band(1, 4.0, 480);
+        eq.set_band(17, -3.0, 480);
+        for _ in 0..480 {
+            eq.process_sample(0.0);
+        }
+        assert_eq!(eq.active.gains_db()[1], 4.0);
+        assert_eq!(eq.active.gains_db()[17], -3.0);
+        eq.set_band(1, 0.0, 480);
+        eq.set_band(17, 0.0, 480);
+        for _ in 0..480 {
+            eq.process_sample(0.0);
+        }
+        assert_eq!(eq.active.gains_db(), &[0.0; 31]);
+    }
+
+    #[test]
     fn desktop_placeholder_starts_no_audio_or_processing_thread() {
         let engine = AudioEngine::pending();
         let status = engine.status();
@@ -1168,6 +1331,7 @@ mod tests {
         };
         let mut project = complete_project(Project::default());
         project.buses[1].device_id = "second-output".to_owned();
+        let outputs = backend.list_outputs().unwrap();
         let engine = AudioEngine::start_streams(
             project,
             &backend,
@@ -1175,6 +1339,7 @@ mod tests {
             "null-output",
             48_000,
             vec![0],
+            &outputs,
             EngineStatus {
                 running: true,
                 backend: backend.name().to_owned(),
@@ -1209,6 +1374,89 @@ mod tests {
         );
         assert!(engine.status().running);
         assert!(engine.status().error.is_none());
+    }
+
+    #[test]
+    fn processing_blocks_preserve_wrapped_capture_and_mono_stereo_outputs() {
+        for input_channels in [1, 2, 8] {
+            let mut project = complete_project(Project::default());
+            project.routes.push(faderry_graph::Route {
+                input: 0,
+                bus: 1,
+                on: true,
+            });
+            project.inputs[0].pan = 0.3;
+            let mut reference = Processor::new(project.clone(), 48_000);
+            let mut expected = [Vec::new(), Vec::new()];
+            let mut captured = Vec::new();
+            for index in 0..BLOCK {
+                let samples = std::array::from_fn(|channel| {
+                    if channel < input_channels {
+                        ((index + channel * 13) as f32 * 0.17).sin() * 0.1
+                    } else {
+                        0.0
+                    }
+                });
+                captured.extend_from_slice(&samples[..input_channels]);
+                let (outputs, _, _, _) = reference.process_frame(&samples);
+                expected[0].push((outputs[0][0] + outputs[0][1]) * 0.5);
+                expected[1].extend_from_slice(&outputs[1]);
+            }
+            let (mut capture_tx, mut capture_rx) = rtrb::RingBuffer::new(captured.len() + 11);
+            capture_tx.push_entire_slice(&[0.0; 7]).unwrap();
+            for _ in 0..7 {
+                capture_rx.pop().unwrap();
+            }
+            capture_tx.push_entire_slice(&captured).unwrap();
+
+            let mut playback = Vec::new();
+            let mut readers = Vec::new();
+            for channels in [1, 2] {
+                let (mut writer, mut reader) = rtrb::RingBuffer::new(BLOCK * channels + 11);
+                writer.push_entire_slice(&[0.0; 7]).unwrap();
+                for _ in 0..7 {
+                    reader.pop().unwrap();
+                }
+                playback.push(Some(writer));
+                readers.push(reader);
+            }
+            let (_commands, command_rx) = rtrb::RingBuffer::new(4);
+            let (meters, _meter_rx) = rtrb::RingBuffer::new(4);
+            let running = Arc::new(AtomicBool::new(true));
+            let worker_running = Arc::clone(&running);
+            let notifier = Arc::new(CaptureNotifier::default());
+            let worker_notifier = Arc::clone(&notifier);
+            let worker = thread::spawn(move || {
+                worker_notifier.register(thread::current());
+                process_loop(
+                    Processor::new(project, 48_000),
+                    input_channels,
+                    capture_rx,
+                    playback,
+                    vec![1, 2],
+                    command_rx,
+                    meters,
+                    Box::new(SetupStream(None)),
+                    Vec::new(),
+                    worker_notifier,
+                    worker_running,
+                    Arc::new(Mutex::new(None)),
+                );
+            });
+            let started = Instant::now();
+            while (readers[0].slots() < BLOCK || readers[1].slots() < BLOCK * 2)
+                && started.elapsed() < Duration::from_secs(1)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            running.store(false, Ordering::Release);
+            notifier.wake();
+            worker.join().unwrap();
+            for (bus, reader) in readers.iter_mut().enumerate() {
+                let actual: Vec<_> = std::iter::from_fn(|| reader.pop().ok()).collect();
+                assert_eq!(actual, expected[bus]);
+            }
+        }
     }
 
     /// Run with --release --ignored --nocapture; never opens or switches audio devices.

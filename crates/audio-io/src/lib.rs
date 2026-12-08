@@ -33,6 +33,11 @@ pub trait AudioBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn list_inputs(&self) -> anyhow::Result<Vec<DeviceInfo>>;
     fn list_outputs(&self) -> anyhow::Result<Vec<DeviceInfo>>;
+    /// Enumerate a consistent pair of endpoint lists. Backends may share work
+    /// between the directions, such as creating the system-loopback input.
+    fn list_devices(&self) -> anyhow::Result<(Vec<DeviceInfo>, Vec<DeviceInfo>)> {
+        Ok((self.list_inputs()?, self.list_outputs()?))
+    }
     fn open_capture(
         &self,
         dev: &str,

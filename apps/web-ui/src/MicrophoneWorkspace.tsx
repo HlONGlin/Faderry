@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, Check, Download, Headphones, Mic, RefreshCw, RotateCcw, Save, Volume2, VolumeX } from 'lucide-react'
-import type { DeviceLists, EngineStatus, MeterFrame, Project } from './types'
+import type { DeviceLists, EngineStatus, Project } from './types'
 import type { Locale } from './i18n'
 import type { MicrophoneSharingStatus, SystemAudioStatus } from './api'
+import { useMeterSelector } from './meter-state'
 import { isMicSharedWithApps, isPhysicalMicrophone, isSingleMicMonitor, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, sortVirtualCableOutputs, type MicSelection } from './microphone'
 import './microphone.css'
 
@@ -73,7 +74,7 @@ const copy = {
 } as const
 
 type Props = {
-  project: Project; devices: DeviceLists; meters: MeterFrame; engine: EngineStatus | null; locale: Locale
+  project: Project; devices: DeviceLists; engine: EngineStatus | null; locale: Locale
   onGain: (db: number) => void; onOutputGain: (db: number) => void; onMute: () => void; onOutputMute: () => void
   onMonitor: (selection: MicSelection, enabled: boolean, shareWithApps: boolean) => Promise<void>
   onSharing: (selection: MicSelection, enabled: boolean) => Promise<void>
@@ -83,7 +84,8 @@ type Props = {
   onSave: () => void; onUndo: () => void; onRefresh: () => Promise<void>
 }
 
-export function MicrophoneWorkspace({ project, devices, meters, engine, locale, onGain, onOutputGain, onMute, onOutputMute, onMonitor, onSharing, onOpenSoundSettings, onOpenCablePage, onInstallCable, systemAudio, onSystemAudio, microphoneSharing, onSave, onUndo, onRefresh }: Props) {
+export function MicrophoneWorkspace({ project, devices, engine, locale, onGain, onOutputGain, onMute, onOutputMute, onMonitor, onSharing, onOpenSoundSettings, onOpenCablePage, onInstallCable, systemAudio, onSystemAudio, microphoneSharing, onSave, onUndo, onRefresh }: Props) {
+  const hasMeterFrame = useMeterSelector(meters => meters.seq > 0)
   const t = copy[locale]
   const input = project.inputs[0]
   const bus = project.buses[0]
@@ -122,7 +124,7 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
     || shareWithApps !== isMicSharedWithApps(project)
     || (shareWithApps && virtualOutputId !== project.buses[1]?.deviceId)
   const connected = isSingleMicMonitor(project)
-  const live = Boolean(engine?.running && engine.backend.toLowerCase().includes('wasapi') && meters.seq > 0)
+  const live = Boolean(engine?.running && engine.backend.toLowerCase().includes('wasapi') && hasMeterFrame)
   const demo = engine?.backend === 'Demo'
   const eligible = Boolean(selectedInput && selectedOutput
     && inputChannel >= 0 && inputChannel < selectedInput.channels
@@ -185,7 +187,7 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
         <div className="microphone-slider-scale"><span>{MIC_GAIN_MIN_DB} dB</span><span>0</span><span>+{MIC_GAIN_MAX_DB} dB</span></div>
         <p className="microphone-help">{t.gainHelp}</p>
         <div className="microphone-quick-actions"><button className="secondary-button" disabled={busy || input.gainDb <= MIC_GAIN_MIN_DB} onClick={() => onGain(Math.max(MIC_GAIN_MIN_DB, input.gainDb - 3))}>−3 dB</button><button className="secondary-button" disabled={busy || input.gainDb >= MIC_GAIN_MAX_DB} onClick={() => onGain(Math.min(MIC_GAIN_MAX_DB, input.gainDb + 3))}>+3 dB</button><button className="secondary-button" disabled={busy} onClick={() => onGain(0)}>{t.reset}</button></div>
-        <MicLevel label={t.inputLevel} value={meters.inputs[0]?.peakDb ?? -120} />
+        <InputMicLevel label={t.inputLevel} index={0} />
         <button className={'microphone-mute' + (input.mute ? ' muted' : '')} aria-pressed={input.mute} disabled={busy} onClick={onMute}>{input.mute ? <VolumeX size={17} /> : <Mic size={17} />}{input.mute ? t.unmute : t.mute}</button>
       </section>
       <section className="microphone-card output-card">
@@ -198,7 +200,7 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
         </select></label>
         <label className="headphone-volume" htmlFor="headphone-volume"><span>{t.monitorGain}</span><output>{bus.faderDb > 0 ? '+' : ''}{bus.faderDb.toFixed(1)} dB</output></label>
         <input id="headphone-volume" aria-label={t.monitorGain} className="microphone-slider" type="range" min="-24" max="12" step="0.1" value={bus.faderDb} disabled={busy} onChange={event => onOutputGain(Number(event.target.value))} />
-        <MicLevel label={t.outputLevel} value={meters.buses[0]?.peakDb ?? -120} />
+        <BusMicLevel label={t.outputLevel} index={0} />
         <button className={'microphone-mute' + (bus.mute ? ' muted' : '')} aria-pressed={bus.mute} disabled={busy} onClick={onOutputMute}>{bus.mute ? <VolumeX size={17} /> : <Headphones size={17} />}{bus.mute ? t.phonesUnmute : t.phonesMute}</button>
         {bus.mute && <p className="microphone-help">{microphoneSharing.active ? t.phonesMuted : zh ? '本机监听已静音。开启下方共享后，其他软件仍可收到麦克风。' : 'Local monitoring is muted. Enable sharing below to send your mic to other apps.'}</p>}
         <p className="microphone-help">{t.outputHelp}</p>
@@ -231,7 +233,7 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
       </div>}
       <p className={'app-sharing-limit' + (!sharingBusy && shareWithApps && microphoneSharing.active && live ? ' app-sharing-live' : '')} role="status" aria-live="polite">{demo ? t.preview : sharingBusy ? shareWithApps ? t.sharingConnecting : t.sharingRestoring : shareWithApps && microphoneSharing.active && live ? <><Check size={15} />{input.mute || project.buses[1]?.mute ? t.sharingMuted : t.sharingReady}</> : shareWithApps ? t.sharingInactive : t.sharingOff}</p>
       {!demo && shareWithApps && !sharingBusy && (!microphoneSharing.active || !live) && <button className="secondary-button" disabled={busy} onClick={() => void applySharing(true)}><RefreshCw size={15} />{zh ? '重新连接共享' : 'Reconnect sharing'}</button>}
-      {shareWithApps && microphoneSharing.active && <MicLevel label={zh ? '发送给其他软件的电平' : 'Level sent to other apps'} value={meters.buses[1]?.peakDb ?? -120} />}
+      {shareWithApps && microphoneSharing.active && <BusMicLevel label={zh ? '发送给其他软件的电平' : 'Level sent to other apps'} index={1} />}
       {failure && <p className="microphone-warning" role="alert">{t.error}: {failure}</p>}
     </section>
     <section className="microphone-monitor">
@@ -239,15 +241,30 @@ export function MicrophoneWorkspace({ project, devices, meters, engine, locale, 
       <div className="microphone-signal-path" aria-label={t.subtitle}><span><Mic size={15} />{selectedInput?.name ?? t.microphone}</span><ArrowRight size={17} /><span>{t.micGain} {input.gainDb.toFixed(1)} dB</span><ArrowRight size={17} /><span><Headphones size={15} />{selectedOutput?.name ?? t.output}</span></div>
       <p>{pending ? t.pending : !connected ? t.keep : t.headphones}</p>
       {engine?.error && !demo && <p className="microphone-warning" role="status">{engine.error}</p>}
-      {(meters.buses[0]?.peakDb ?? -120) >= 0 && <p className="microphone-warning">{t.limiter}</p>}
+      <LimiterWarning text={t.limiter} />
     </section>
     <footer className="microphone-footnote"><Check size={15} /><div>{t.external}<small>{t.details}</small></div></footer>
     </>}
   </main>
 }
 
+function InputMicLevel({ label, index }: { label: string; index: number }) {
+  const value = useMeterSelector(meters => meters.inputs[index]?.peakDb ?? -120)
+  return <MicLevel label={label} value={value} />
+}
+
+function BusMicLevel({ label, index }: { label: string; index: number }) {
+  const value = useMeterSelector(meters => meters.buses[index]?.peakDb ?? -120)
+  return <MicLevel label={label} value={value} />
+}
+
+function LimiterWarning({ text }: { text: string }) {
+  const clipping = useMeterSelector(meters => (meters.buses[0]?.peakDb ?? -120) >= 0)
+  return clipping ? <p className="microphone-warning">{text}</p> : null
+}
+
 function MicLevel({ label, value }: { label: string; value: number }) {
   const db = Number.isFinite(value) ? value : -120
   const level = Math.max(0, Math.min(100, (db + 60) / 60 * 100))
-  return <div className="microphone-level"><div><span>{label}</span><output>{db <= -60 ? '−∞ dBFS' : db.toFixed(1) + ' dBFS'}</output></div><div className={'microphone-level-track' + (db >= 0 ? ' clipping' : '')} role="meter" aria-label={label} aria-valuemin={-60} aria-valuemax={0} aria-valuenow={Math.max(-60, Math.min(0, db))}><i style={{ width: level + '%' }} /></div></div>
+  return <div className="microphone-level"><div><span>{label}</span><output>{db <= -60 ? '−∞ dBFS' : db.toFixed(1) + ' dBFS'}</output></div><div className={'microphone-level-track' + (db >= 0 ? ' clipping' : '')} role="meter" aria-label={label} aria-valuemin={-60} aria-valuemax={0} aria-valuenow={Math.max(-60, Math.min(0, db))}><i style={{ transform: 'scaleX(' + level / 100 + ')' }} /></div></div>
 }
